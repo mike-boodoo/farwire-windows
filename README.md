@@ -15,6 +15,9 @@ relay server it connects through.
 | `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
 | `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
 | `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
+| `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
+| `core/src/reverb.rs` | The preloaded reverb. |
+| `plugin/src/feature.rs` | The plugin's side: polls the feature server, fades the chosen effect in and out on the audio thread. |
 | `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
 | `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
 | `plugin/src/rt.rs` | Audio-thread code: no allocation, no locks. |
@@ -52,7 +55,39 @@ Installation and first-session steps are in [INSTALL.md](INSTALL.md).
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
+- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail.
+- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+
+## Remote features (preloaded effects)
+
+The plugin ships with effects already loaded, and a **feature server** decides
+which one runs on the plugin's output. Because the server only names a
+preloaded effect and its settings, it can swap one in or out of every running
+plugin at any moment, from wherever it runs (a dev box, a cloud environment),
+without rebuilding or reloading the plugin. Today the catalog is `reverb` and
+`none`.
+
+Run the server where you develop (it starts out serving the reverb):
+
+    cargo run --release -p farwire --bin feature-server -- 0.0.0.0:7450 --file feature.txt
+
+Put its address in the plugin's **Feature server** box (`host:7450`), or set
+`FARWIRE_FEATURE_SERVER`. Within a second the plugin shows
+`Feature: reverb (...) v0 from host:7450` and you hear the reverb. Then swap:
+
+    feature-server push host:7450 feature=none
+    feature-server push host:7450 feature=reverb mix=0.5 room=0.9
+    curl -X POST --data-binary 'feature = none' http://host:7450/feature
+
+or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
+leave out keep their values; unknown features are refused.
+
+- The plugin asks once a second (plain HTTP, `GET /feature`). Swaps fade over 50 ms.
+- The effect's memory is allocated when the plugin starts, so a swap never allocates on the audio thread.
+- If the server stops answering, the last feature keeps running; clearing the box turns it off.
+- It only changes what this track plays. Send mode still records and shares the dry input.
+- Plain HTTP only. To reach a server that isn't on your network, tunnel it, e.g. `ssh -L 7450:localhost:7450 devbox`, then use `127.0.0.1:7450`.
 
 ## Sessions
 

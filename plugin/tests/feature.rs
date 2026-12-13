@@ -1,0 +1,127 @@
+//! A feature server swapping the plugin's preloaded reverb in and out while audio runs.
+use farwire::feature::{self, FeatureKind, FeatureSpec, FeatureState};
+use farwire_plugin::feature::{run_poller, FeatureInsert};
+use farwire_plugin::shared::{Config, Shared};
+use parking_lot::RwLock;
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+use std::net::TcpListener;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+struct Counting;
+thread_local!(static ALLOCS: Cell<usize> = const { Cell::new(0) });
+unsafe impl GlobalAlloc for Counting {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        ALLOCS.with(|a| a.set(a.get() + 1));
+        System.alloc(l)
+    }
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        System.dealloc(p, l)
+    }
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, n: usize) -> *mut u8 {
+        ALLOCS.with(|a| a.set(a.get() + 1));
+        System.realloc(p, l, n)
+    }
+}
+#[global_allocator]
+static GLOBAL: Counting = Counting;
+fn allocs() -> usize {
+    ALLOCS.with(|a| a.get())
+}
+
+const RATE: u32 = 48_000;
+const BLOCK: usize = 256;
+
+/// Runs blocks of a tone through the insert until `done` says stop.
+/// Returns the energy the insert added on top of the dry signal in the last block.
+fn run_until(fx: &mut FeatureInsert, shared: &Shared, rt_allocs: &mut usize, done: impl Fn(&FeatureInsert) -> bool) -> f32 {
+    let mut l = vec![0.0f32; BLOCK];
+    let mut r = vec![0.0f32; BLOCK];
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut i = 0u64;
+    loop {
+        for (k, (a, b)) in l.iter_mut().zip(r.iter_mut()).enumerate() {
+            let x = 0.3 * ((i * BLOCK as u64 + k as u64) as f32 * 0.05).sin();
+            *a = x;
+            *b = x;
+        }
+        let dry = l.clone();
+        let before = allocs();
+        fx.process(&mut [&mut l[..], &mut r[..]], &shared.feature);
+        *rt_allocs += allocs() - before;
+        i += 1;
+        let added: f32 = l.iter().zip(&dry).map(|(o, d)| (o - d) * (o - d)).sum();
+        if done(fx) {
+            return added;
+        }
+        assert!(Instant::now() < deadline, "timed out waiting for the swap to reach the audio");
+        std::thread::sleep(Duration::from_millis(5)); // about real time
+    }
+}
+
+#[test]
+fn server_swaps_the_preloaded_reverb_in_and_out_of_running_audio() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let state = FeatureState::new(FeatureSpec { kind: FeatureKind::None, ..FeatureSpec::default() });
+    let s = state.clone();
+    std::thread::spawn(move || feature::serve(listener, s, false));
+
+    let shared = Shared::new();
+    let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+
+    let mut fx = FeatureInsert::new(RATE);
+    let mut rt_allocs = 0;
+
+    // Nothing swapped in yet: audio passes through unchanged.
+    let wait = Instant::now() + Duration::from_secs(5);
+    while shared.feature_status.lock().is_empty() && Instant::now() < wait {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shared.feature_status.lock().contains("none"), "{}", shared.feature_status.lock());
+    let added = run_until(&mut fx, &shared, &mut rt_allocs, |_| true);
+    assert_eq!(added, 0.0);
+
+    // Swap the reverb in from the "remote" side.
+    state.apply("feature = reverb\nmix = 0.6").unwrap();
+    let added = run_until(&mut fx, &shared, &mut rt_allocs, |fx| fx.wet() >= 0.6);
+    assert!(added > 0.0, "the reverb adds a tail");
+    assert!(shared.feature_status.lock().contains("reverb"));
+
+    // The server goes away: the preloaded reverb keeps running.
+    // (Simulated by pointing at a closed port.)
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    config.write().feature_server = dead.clone();
+    let wait = Instant::now() + Duration::from_secs(5);
+    while !shared.feature_status.lock().contains("unreachable") && Instant::now() < wait {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(shared.feature_status.lock().contains("keeping reverb"), "{}", shared.feature_status.lock());
+    assert_eq!(shared.feature.kind(), FeatureKind::Reverb);
+
+    // Back to the server, which swaps it out: fades to exactly dry.
+    config.write().feature_server = addr.clone();
+    state.apply("feature = none").unwrap();
+    run_until(&mut fx, &shared, &mut rt_allocs, |fx| fx.wet() == 0.0);
+    let added = run_until(&mut fx, &shared, &mut rt_allocs, |_| true);
+    assert_eq!(added, 0.0, "swapped out means untouched audio");
+
+    assert_eq!(rt_allocs, 0, "swapping must never allocate on the audio thread");
+    stop.store(true, Ordering::Relaxed);
+    poller.join().unwrap();
+}
+
+#[test]
+fn swap_fades_instead_of_jumping() {
+    let shared = Shared::new();
+    let mut fx = FeatureInsert::new(RATE);
+    shared.feature.store(&FeatureSpec { mix: 1.0, ..FeatureSpec::preloaded_reverb() });
+    let mut buf = vec![0.0f32; 64];
+    fx.process(&mut [&mut buf[..]], &shared.feature);
+    assert!(fx.wet() > 0.0 && fx.wet() < 0.1, "one short block only starts the 50 ms fade: {}", fx.wet());
+}

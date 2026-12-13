@@ -5,8 +5,12 @@
 //! * `peer`  - one producer's replica: records, streams, receives, renders
 //! * `room`  - room ids, invite links, short codes, encryption
 //! * `net`   - length-prefixed TCP frames, the relay and its short-code directory
+//! * `feature` - remote selection of preloaded effects (the feature server and its client)
+//! * `reverb`  - the preloaded reverb
 pub mod audio;
 pub mod crdt;
+pub mod feature;
 pub mod net;
 pub mod peer;
+pub mod reverb;
 pub mod room;

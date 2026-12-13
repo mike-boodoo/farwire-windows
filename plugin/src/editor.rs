@@ -27,6 +27,7 @@ struct Ui {
     /// (joining with a link sets the relay) without fighting what's being typed.
     seen_relay: String,
     seen_name: String,
+    feature_server: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
@@ -58,6 +59,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         print_gain: None,
         seen_relay: String::new(),
         seen_name: String::new(),
+        feature_server: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -77,6 +79,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             ui.name = c.display_name.clone();
             ui.seen_name = c.display_name.clone();
             ui.channel_name = c.channel_name.clone();
+            ui.feature_server = c.feature_server.clone();
         },
         |ctx, setter, ui| {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -129,7 +132,27 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             params.config.write().display_name = st.seen_name.clone();
         }
         ui.end_row();
+        ui.label("Feature server");
+        if ui
+            .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 (optional)").desired_width(200.0))
+            .on_hover_text("A farwire feature server picks which preloaded effect (e.g. reverb) runs on this track, and can swap it at any time")
+            .changed()
+        {
+            params.config.write().feature_server = st.feature_server.trim().to_string();
+        }
+        ui.end_row();
     });
+    {
+        let status = st.shared.feature_status.lock().clone();
+        if !status.is_empty() {
+            let kind = st.shared.feature.kind();
+            let color = if kind == farwire::feature::FeatureKind::None { Color32::GRAY } else { GREEN };
+            ui.horizontal(|ui| {
+                status_dot(ui, color);
+                ui.label(RichText::new(format!("Feature: {status}")).weak());
+            });
+        }
+    }
     let save_identity = |st: &Ui| {
         let mut c = st.params.config.write();
         c.relay = st.relay.trim().to_string();

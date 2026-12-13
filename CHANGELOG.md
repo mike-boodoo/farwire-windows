@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Remote features: a feature server picks which *preloaded* effect runs on the plugin's
+  output, and can swap it in or out at any moment. The first preloaded effect is a
+  stereo reverb. Point the new "Feature server" box (or `FARWIRE_FEATURE_SERVER`) at
+  `farwire-feature-server`, then swap with `farwire-feature-server push`, curl, or by
+  editing a watched file. Swaps fade over 50 ms and never allocate on the audio thread;
+  if the server goes away, the last feature keeps running.
+
 ## 0.1.1
 
 - Typing in the plugin window on Windows: the window now takes keyboard focus when you

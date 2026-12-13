@@ -63,12 +63,18 @@ jobs:
             cargo build --release -p farwire --bin relay --target x86_64-apple-darwin
             lipo -create -output target/bundled/farwire-relay \
               target/aarch64-apple-darwin/release/relay target/x86_64-apple-darwin/release/relay
+            cargo build --release -p farwire --bin feature-server --target aarch64-apple-darwin
+            cargo build --release -p farwire --bin feature-server --target x86_64-apple-darwin
+            lipo -create -output target/bundled/farwire-feature-server \
+              target/aarch64-apple-darwin/release/feature-server target/x86_64-apple-darwin/release/feature-server
           elif [ "$RUNNER_OS" = "Windows" ]; then
-            cargo build --release -p farwire --bin relay
+            cargo build --release -p farwire --bin relay --bin feature-server
             cp target/release/relay.exe target/bundled/farwire-relay.exe
+            cp target/release/feature-server.exe target/bundled/farwire-feature-server.exe
           else
-            cargo build --release -p farwire --bin relay
+            cargo build --release -p farwire --bin relay --bin feature-server
             cp target/release/relay target/bundled/farwire-relay
+            cp target/release/feature-server target/bundled/farwire-feature-server
           fi
 
       - name: Validate CLAP
