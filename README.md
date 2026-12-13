@@ -1,1 +1,160 @@
-# farwire-windows
+# farwire
+
+Shared DAW channels at a distance. One producer records on a channel they own,
+and the others see it appear and hear it live in their own DAW. They can put
+effects on it without touching the original. Every take and effect is signed
+by the person who made it.
+
+This repo builds a VST3 and CLAP plugin for macOS, Windows and Linux, plus the
+relay server it connects through.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
+| `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
+| `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
+| `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
+| `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
+| `plugin/src/rt.rs` | Audio-thread code: no allocation, no locks. |
+| `plugin/src/engine.rs` | Network thread: relay connection, recording, live feed, rendering finished takes. |
+| `plugin/src/editor.rs` | The plugin window. |
+| `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
+| `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
+| `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
+| `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
+| `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
+| `.github/workflows/build.yml` | CI: tests, builds and packages for all three OSes. |
+
+## Building
+
+Install Rust (https://rustup.rs), then from the repo root:
+
+| OS | Command | Output |
+|---|---|---|
+| macOS (Intel + Apple Silicon) | `rustup target add x86_64-apple-darwin aarch64-apple-darwin` then `cargo xtask bundle-universal farwire-plugin --release` | `target/bundled/farwire.vst3`, `farwire.clap` |
+| Windows | `cargo xtask bundle farwire-plugin --release` | same |
+| Linux | install `libx11-xcb-dev libxcursor-dev libgl1-mesa-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxkbcommon-dev`, then `cargo xtask bundle farwire-plugin --release` | same |
+
+The relay is `cargo build --release -p farwire --bin relay`.
+
+Or push this repo to GitHub: the workflow builds all three platforms and
+uploads a zip for each. Pushing a tag like `v0.1.0` also attaches the zips to
+a GitHub release.
+
+Installation and first-session steps are in [INSTALL.md](INSTALL.md).
+
+## Tests
+
+    cargo test --release --workspace
+
+- `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
+- `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
+- `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
+- `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+
+## Sessions
+
+Sessions work like meeting rooms:
+
+- **Room id**: the hash of the host's signed "create room" message. It's 32
+  bytes, needs no registry, and can't be faked.
+- **Invite link**: `farwire://relay:7447/<room id>#<secret>`. The secret, after
+  `#`, never reaches a server. From it come the room key, which encrypts all
+  session traffic, and the invite key, which lets a link holder admit
+  themselves.
+- **Short code**: `482-913-0571`, an alias the relay keeps for 30 days. It
+  carries no secret, so joining by code means knocking. The host presses
+  "Let in", which records the admission and seals the room key to the
+  newcomer's identity.
+- **Rules every replica enforces**: only members' changes count. A
+  non-member's changes wait until they're admitted. When the host removes
+  someone, their changes made after that stop counting, on every replica, in
+  any delivery order.
+
+## Testing it the way a DAW loads it
+
+`hosttests/run.sh` (Linux, after `cargo xtask bundle farwire-plugin --release`)
+loads the built plugin binaries in real hosts. CI runs it on every push.
+
+1. **pluginval**, strictness 10, on `farwire.vst3`: loading, the editor (also while
+   audio runs), processing, state save and restore, automation, parameter thread
+   safety, bus layouts and fuzzing.
+2. **Ardour's own VST3 scanner** recognises and instantiates it (Fx, Tools,
+   Network; stereo in and out).
+3. **Carla** loads two instances of the plugin binary on a JACK fake sound card,
+   joined to a session that `session` (a command-line producer) hosts through a relay.
+   One instance records a 440 Hz take that arrives sample-identical. The other plays
+   the command-line producer's 660 Hz tone live.
+4. **The plugin window**, opened inside Carla on a virtual display, screenshotted.
+
+Not covered here: the macOS and Windows builds (CI builds them; nobody has
+opened them in a DAW yet), Audio Unit and AAX hosts, and running inside a full
+Ardour session. Ardour's headless scripting can't load VST3 plugins.
+
+### Headless setup
+
+When a project has no session saved, the plugin reads `FARWIRE_RELAY`,
+`FARWIRE_NAME`, `FARWIRE_JOIN` (an invite link or code) and `FARWIRE_RECEIVE`
+(the name of a channel to play in Receive mode). This is for render servers
+and automated tests. A session saved in the project always wins.
+
+## How it runs inside the DAW
+
+    DAW audio thread ──rt.rs──▶ ring ──▶ network thread (engine.rs) ──TCP──▶ relay ──▶ other producers
+          ▲                                     │
+          └──── live ring / finished-take timeline ◀┘
+
+- **Send mode:** while Record is armed and the DAW is playing, the track is
+  summed to mono and handed to the network thread. That thread streams it live,
+  then sends the lossless take with a signed hash when you stop. The track's
+  own audio passes through untouched.
+- **Receive mode:** while the chosen channel's owner is recording, you hear
+  them live through a jitter buffer. Finished takes are rendered with the
+  shared effects, converted to your sample rate, and played at the song
+  position they were recorded at when your transport runs.
+- **Saved with the project:** relay, room, names, mode and channel choices.
+  Your signing key is stored once per machine, not in the project.
+
+## Limits
+
+- No Audio Unit (Logic) or AAX (Pro Tools) build.
+- Mono: recording sums to mono, and Receive plays mono on all outputs.
+- Live audio is 8-bit mu-law over TCP. It is a placeholder for Opus over UDP;
+  finished takes are always lossless.
+- No transport sync between DAWs. Takes land at the song position they were
+  recorded at, so both projects need the same tempo and start.
+- Three built-in effects (low-pass, high-pass, gain). Third-party plugins on
+  the shared chain would need the owner to stream processed audio back.
+- Removing someone doesn't change the room key yet, so a removed person who
+  keeps listening on the relay can still decrypt later traffic. Their changes
+  are refused, but rotating the key is still to do.
+- Short-code lookups are only slowed down (250 ms each), not rate-limited per address.
+- Changing an effect re-renders that channel's finished takes on the network
+  thread. That is fine for takes minutes long, but not for hour-long ones.
+
+## Known issues from host testing
+
+- The window needs OpenGL. farwire checks first: without an sRGB framebuffer it
+  opens without one (colours a little lighter), and with no usable OpenGL it
+  opens no custom window, so the DAW shows its generic parameter panel. Before
+  this check, such displays crashed the host.
+- When a window closes, the window library can log a harmless drawing error.
+- Live playback can drift slightly against the receiver's sound card clock;
+  the jitter buffer catches up by skipping samples. Drift correction is still to do.
+
+## Licensing
+
+nih-plug's VST3 binding (`vst3-sys`) is GPLv3, so a distributed VST3 build
+must be GPLv3. The CLAP build does not carry that requirement. To keep farwire
+under another license, ship CLAP only by disabling nih-plug's `vst3` feature
+and removing `nih_export_vst3!`.
+
+## Known validator results
+
+`clap-validator` 0.4.1: 29 passed, 4 failed, 1 warning. The failures are in
+state save/reload, and nih-plug's own `gain` example fails the same four
+checks. They come from the framework, not farwire. Everything that runs
+farwire's own code passes: processing at varying block sizes and sample rates,
+parameter and transport fuzzing, reset/reactivate, and layouts.

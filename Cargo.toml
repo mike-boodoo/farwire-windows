@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = ["core", "plugin", "xtask"]
+
+# Our copy of nih-plug's egui editor crate, with the sRGB framebuffer made optional
+# (see vendor/nih_plug_egui and plugin/src/gl_probe.rs).
+[patch."https://github.com/robbert-vdh/nih-plug.git"]
+nih_plug_egui = { path = "vendor/nih_plug_egui" }
+
+[profile.release]
+lto = "thin"
+strip = "symbols"
+
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

@@ -1,0 +1,19 @@
+[package]
+name = "farwire"
+version = "0.1.1"
+edition = "2021"
+description = "Shared, owner-attributed DAW channels replicated between remote peers (ReWire-at-a-distance core)"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+bincode = "1"
+ed25519-dalek = { version = "2", features = ["rand_core"] }
+rand = "0.8"
+blake3 = "1"
+hound = "3"
+chacha20poly1305 = "0.10"
+crypto_box = { version = "0.9", features = ["std"] }
+data-encoding = "2"
+
+[dev-dependencies]
+rand = "0.8"

@@ -1,0 +1,121 @@
+# Builds farwire.vst3 and farwire.clap for macOS (universal: Intel + Apple Silicon),
+# Windows and Linux, plus the relay for each. Push a tag like v0.1.0 to also
+# publish a GitHub release with the zips attached.
+name: build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  plugin:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-24.04
+            bundle: bundle
+          - name: macos-universal
+            os: macos-14
+            bundle: bundle-universal
+          - name: windows-x86_64
+            os: windows-2022
+            bundle: bundle
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-xcb-dev libxcursor-dev libgl1-mesa-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Test
+        run: cargo test --release --workspace
+
+      - name: Bundle plugin
+        shell: bash
+        run: cargo xtask ${{ matrix.bundle }} farwire-plugin --release
+
+      - name: Sign (macOS, ad hoc)
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --deep --sign - target/bundled/farwire.vst3
+          codesign --force --deep --sign - target/bundled/farwire.clap
+
+      - name: Build relay
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            cargo build --release -p farwire --bin relay --target aarch64-apple-darwin
+            cargo build --release -p farwire --bin relay --target x86_64-apple-darwin
+            lipo -create -output target/bundled/farwire-relay \
+              target/aarch64-apple-darwin/release/relay target/x86_64-apple-darwin/release/relay
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            cargo build --release -p farwire --bin relay
+            cp target/release/relay.exe target/bundled/farwire-relay.exe
+          else
+            cargo build --release -p farwire --bin relay
+            cp target/release/relay target/bundled/farwire-relay
+          fi
+
+      - name: Validate CLAP
+        if: runner.os == 'Linux'
+        run: |
+          cargo install --git https://github.com/free-audio/clap-validator --locked --root "$RUNNER_TEMP/cv"
+          "$RUNNER_TEMP/cv/bin/clap-validator" validate target/bundled/farwire.clap --only-failed
+
+      - name: Host tests (pluginval, Ardour scanner, Carla end to end, window screenshots)
+        if: runner.os == 'Linux'
+        run: hosttests/run.sh
+        env:
+          OUT: ${{ runner.temp }}/hosttests
+
+      - name: Upload window screenshots
+        if: runner.os == 'Linux'
+        uses: actions/upload-artifact@v4
+        with:
+          name: farwire-window-screenshots
+          path: ${{ runner.temp }}/hosttests/gui/*.png
+
+      - name: Package
+        shell: bash
+        run: |
+          cp INSTALL.md target/bundled/
+          cd target/bundled
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            7z a ../../farwire-${{ matrix.name }}.zip .
+          else
+            zip -ry ../../farwire-${{ matrix.name }}.zip .
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farwire-${{ matrix.name }}
+          path: farwire-${{ matrix.name }}.zip
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: plugin
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: farwire-*.zip
