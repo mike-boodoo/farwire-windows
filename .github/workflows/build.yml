@@ -44,18 +44,15 @@ jobs:
         shell: bash
         run: cargo xtask ${{ matrix.bundle }} farwire-plugin --release
 
-      - name: Build relay
+      - name: Build relay, session and feature server
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "Windows" ]; then
-            cargo build --release -p farwire --bin relay --bin feature-server
-            cp target/release/relay.exe target/bundled/farwire-relay.exe
-            cp target/release/feature-server.exe target/bundled/farwire-feature-server.exe
-          else
-            cargo build --release -p farwire --bin relay --bin feature-server
-            cp target/release/relay target/bundled/farwire-relay
-            cp target/release/feature-server target/bundled/farwire-feature-server
-          fi
+          set -euo pipefail
+          cargo build --release -p farwire --bin relay --bin session --bin feature-server
+          ext=""; [ "$RUNNER_OS" = "Windows" ] && ext=".exe"
+          for b in relay session feature-server; do
+            cp "target/release/$b$ext" "target/bundled/farwire-$b$ext"
+          done
 
       - name: Validate CLAP
         if: runner.os == 'Linux'
@@ -80,6 +77,10 @@ jobs:
         shell: bash
         run: |
           cp INSTALL.md target/bundled/
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            # The installer finds farwire.vst3 next to it and installs without building.
+            cp install-windows.ps1 "Install farwire.cmd" "Uninstall farwire.cmd" target/bundled/
+          fi
           cd target/bundled
           if [ "$RUNNER_OS" = "Windows" ]; then
             7z a ../../farwire-${{ matrix.name }}.zip .
@@ -196,7 +197,7 @@ jobs:
           if [ "$REF_TYPE" = tag ]; then
             what="farwire $REF_NAME released"
           else
-            what="farwire build $RUN_NUMBER deployed (${SHA:0:7})"
+            what="farwire for Windows build $RUN_NUMBER deployed (${SHA:0:7})"
           fi
           subject="$(printf '%s' "$COMMIT_MESSAGE" | head -n 1 | cut -c1-120)"
           if [ -n "$FARWIRE_MODULE_SIGNING_KEY" ]; then

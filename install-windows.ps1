@@ -13,6 +13,9 @@
   user plug-in folders instead (%LOCALAPPDATA%\Programs\Common\VST3 and \CLAP).
   It also puts farwire-relay.exe, farwire-session.exe and farwire-feature-server.exe in the "dist" folder.
 
+  From a downloaded build (farwire.vst3 and farwire.clap next to this script), it skips the
+  tools and the build and installs those.
+
 .PARAMETER UserOnly
   Install into your user plug-in folders without asking for administrator permission.
 
@@ -89,70 +92,84 @@ if ($Uninstall) {
 Write-Host 'farwire installer for Windows' -ForegroundColor White
 Write-Host "Source: $Root"
 
-# ---------------------------------------------------------------- 1. C++ build tools
-function Test-MsvcTools {
-    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
-    if (-not (Test-Path $vswhere)) { return $false }
-    $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
-    return [bool]$found
-}
-
-Step 'Checking for Microsoft C++ Build Tools'
-if (Test-MsvcTools) {
-    Done 'found'
+$Dist = $null
+if ((Test-Path (Join-Path $Root 'farwire.vst3')) -and (Test-Path (Join-Path $Root 'farwire.clap'))) {
+    # ---------------------------------------------------------------- downloaded build
+    $Built = $Root
+    Step 'Using the plug-ins that came with this download'
+    # A downloaded zip marks every file as coming from the internet; some DAWs refuse to load those.
+    Get-ChildItem -Recurse -File -Path $Root | Unblock-File
+    Done $Built
 } else {
-    if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
-        throw ("winget isn't available, so the C++ Build Tools can't be installed automatically. " +
-            "Install 'Build Tools for Visual Studio 2022' with the 'Desktop development with C++' workload from " +
-            "https://visualstudio.microsoft.com/visual-cpp-build-tools/ and run this installer again.")
+    if (-not (Test-Path (Join-Path $Root 'Cargo.toml'))) {
+        throw "No farwire.vst3 here and no source to build it from."
     }
-    Write-Host '    Not found. Installing them with winget (a few GB; Windows will ask for permission)...'
-    & winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements `
-        --override '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
-    if (-not (Test-MsvcTools)) {
-        throw ("The C++ Build Tools still aren't there. Install 'Build Tools for Visual Studio 2022' with the " +
-            "'Desktop development with C++' workload from https://visualstudio.microsoft.com/visual-cpp-build-tools/ " +
-            "and run this installer again.")
+
+    # ---------------------------------------------------------------- 1. C++ build tools
+    function Test-MsvcTools {
+        $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+        if (-not (Test-Path $vswhere)) { return $false }
+        $found = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+        return [bool]$found
     }
-    Done 'installed'
-}
 
-# ---------------------------------------------------------------- 2. Rust
-Step 'Checking for Rust'
-$CargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
-$env:Path = "$CargoBin;$env:Path"
-if (Get-Command cargo -ErrorAction SilentlyContinue) {
-    Done (& cargo --version)
-} else {
-    Write-Host '    Not found. Installing Rust with rustup (into your user folder)...'
-    $init = Join-Path $env:TEMP 'rustup-init.exe'
-    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-    Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init -UseBasicParsing
-    & $init -y --profile minimal --default-toolchain stable
-    if ($LASTEXITCODE -ne 0) { throw 'Installing Rust failed. See the messages above.' }
-    Done (& cargo --version)
-}
+    Step 'Checking for Microsoft C++ Build Tools'
+    if (Test-MsvcTools) {
+        Done 'found'
+    } else {
+        if (-not (Get-Command winget -ErrorAction SilentlyContinue)) {
+            throw ("winget isn't available, so the C++ Build Tools can't be installed automatically. " +
+                "Install 'Build Tools for Visual Studio 2022' with the 'Desktop development with C++' workload from " +
+                "https://visualstudio.microsoft.com/visual-cpp-build-tools/ and run this installer again.")
+        }
+        Write-Host '    Not found. Installing them with winget (a few GB; Windows will ask for permission)...'
+        & winget install --id Microsoft.VisualStudio.2022.BuildTools -e --accept-source-agreements --accept-package-agreements `
+            --override '--passive --wait --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+        if (-not (Test-MsvcTools)) {
+            throw ("The C++ Build Tools still aren't there. Install 'Build Tools for Visual Studio 2022' with the " +
+                "'Desktop development with C++' workload from https://visualstudio.microsoft.com/visual-cpp-build-tools/ " +
+                "and run this installer again.")
+        }
+        Done 'installed'
+    }
 
-# ---------------------------------------------------------------- 3. build
-Step 'Building farwire (the first build takes several minutes)'
-Push-Location $Root
-try {
-    & cargo xtask bundle farwire-plugin --release
-    if ($LASTEXITCODE -ne 0) { throw 'Building the plugin failed. See the messages above.' }
-    & cargo build --release -p farwire --bin relay --bin session --bin feature-server
-    if ($LASTEXITCODE -ne 0) { throw 'Building the relay failed. See the messages above.' }
-} finally {
-    Pop-Location
+    # ---------------------------------------------------------------- 2. Rust
+    Step 'Checking for Rust'
+    $CargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    $env:Path = "$CargoBin;$env:Path"
+    if (Get-Command cargo -ErrorAction SilentlyContinue) {
+        Done (& cargo --version)
+    } else {
+        Write-Host '    Not found. Installing Rust with rustup (into your user folder)...'
+        $init = Join-Path $env:TEMP 'rustup-init.exe'
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        Invoke-WebRequest -Uri 'https://win.rustup.rs/x86_64' -OutFile $init -UseBasicParsing
+        & $init -y --profile minimal --default-toolchain stable
+        if ($LASTEXITCODE -ne 0) { throw 'Installing Rust failed. See the messages above.' }
+        Done (& cargo --version)
+    }
+
+    # ---------------------------------------------------------------- 3. build
+    Step 'Building farwire (the first build takes several minutes)'
+    Push-Location $Root
+    try {
+        & cargo xtask bundle farwire-plugin --release
+        if ($LASTEXITCODE -ne 0) { throw 'Building the plugin failed. See the messages above.' }
+        & cargo build --release -p farwire --bin relay --bin session --bin feature-server
+        if ($LASTEXITCODE -ne 0) { throw 'Building the relay failed. See the messages above.' }
+    } finally {
+        Pop-Location
+    }
+    if (-not (Test-Path (Join-Path $Built 'farwire.vst3')) -or -not (Test-Path (Join-Path $Built 'farwire.clap'))) {
+        throw "The build finished but $Built doesn't contain farwire.vst3 and farwire.clap."
+    }
+    $Dist = Join-Path $Root 'dist'
+    New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+    Copy-Item -Force (Join-Path $Root 'target\release\relay.exe') (Join-Path $Dist 'farwire-relay.exe')
+    Copy-Item -Force (Join-Path $Root 'target\release\session.exe') (Join-Path $Dist 'farwire-session.exe')
+    Copy-Item -Force (Join-Path $Root 'target\release\feature-server.exe') (Join-Path $Dist 'farwire-feature-server.exe')
+    Done "built: $Built"
 }
-if (-not (Test-Path (Join-Path $Built 'farwire.vst3')) -or -not (Test-Path (Join-Path $Built 'farwire.clap'))) {
-    throw "The build finished but $Built doesn't contain farwire.vst3 and farwire.clap."
-}
-$Dist = Join-Path $Root 'dist'
-New-Item -ItemType Directory -Force -Path $Dist | Out-Null
-Copy-Item -Force (Join-Path $Root 'target\release\relay.exe') (Join-Path $Dist 'farwire-relay.exe')
-Copy-Item -Force (Join-Path $Root 'target\release\session.exe') (Join-Path $Dist 'farwire-session.exe')
-Copy-Item -Force (Join-Path $Root 'target\release\feature-server.exe') (Join-Path $Dist 'farwire-feature-server.exe')
-Done "built: $Built"
 
 # ---------------------------------------------------------------- 4. install
 Step 'Installing the plugin'
@@ -176,7 +193,7 @@ Write-Host 'farwire is installed.' -ForegroundColor Green
 Write-Host '  1. Open your DAW and rescan plug-ins (or restart it).'
 Write-Host '  2. Add "farwire" as an effect on a track (VST3, or CLAP where your DAW supports it).'
 Write-Host '  3. Open its window: start a session, or paste an invite link or code to join one.'
-Write-Host "  The relay server and command-line tool are in $Dist"
+if ($Dist) { Write-Host "  The relay server and command-line tool are in $Dist" }
 if ($installedTo[0] -like "$env:LOCALAPPDATA*") {
     Write-Host ''
     Write-Host '  Installed to your user plug-in folders. If your DAW does not find it, add this folder to its VST3 paths:'
