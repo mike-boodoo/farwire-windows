@@ -6,7 +6,9 @@
 //! sRGB-capable framebuffer, or no OpenGL at all. So we ask first, the same
 //! way the window library will: sRGB if offered, plain if not, and no custom
 //! window at all if nothing works (the DAW then shows its own parameter panel).
-//! macOS and Windows always provide what the window needs.
+//! On macOS the window needs a hardware-accelerated OpenGL 3.2 renderer, which
+//! virtual machines (CI runners among them) may not have; we ask for that pixel
+//! format first. Windows always provides what the window needs.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GlSupport {
@@ -17,8 +19,48 @@ pub enum GlSupport {
     Unavailable,
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn probe() -> GlSupport {
+    GlSupport::Srgb
+}
+
+#[cfg(target_os = "macos")]
+pub fn probe() -> GlSupport {
+    use objc::runtime::Object;
+    use objc::{class, msg_send, sel, sel_impl};
+
+    // NSOpenGLPixelFormatAttribute values (NSOpenGL.h).
+    const DOUBLE_BUFFER: u32 = 5;
+    const COLOR_SIZE: u32 = 8;
+    const ALPHA_SIZE: u32 = 11;
+    const DEPTH_SIZE: u32 = 12;
+    const STENCIL_SIZE: u32 = 13;
+    const ACCELERATED: u32 = 73;
+    const OPENGL_PROFILE: u32 = 99;
+    const PROFILE_3_2_CORE: u32 = 0x3200;
+
+    // The same attributes baseview passes for our GlConfig (see its src/gl/macos.rs),
+    // so our answer matches its. macOS has no sRGB attribute here; baseview doesn't ask.
+    #[rustfmt::skip]
+    let attrs: [u32; 12] = [
+        OPENGL_PROFILE, PROFILE_3_2_CORE,
+        COLOR_SIZE, 24,
+        ALPHA_SIZE, 8,
+        DEPTH_SIZE, 24,
+        STENCIL_SIZE, 8,
+        ACCELERATED,
+        DOUBLE_BUFFER,
+    ];
+    let mut terminated = [0u32; 13];
+    terminated[..12].copy_from_slice(&attrs);
+    unsafe {
+        let alloc: *mut Object = msg_send![class!(NSOpenGLPixelFormat), alloc];
+        let format: *mut Object = msg_send![alloc, initWithAttributes: terminated.as_ptr()];
+        if format.is_null() {
+            return GlSupport::Unavailable;
+        }
+        let () = msg_send![format, release];
+    }
     GlSupport::Srgb
 }
 

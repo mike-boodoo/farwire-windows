@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["core", "plugin", "xtask"]
+members = ["core", "plugin", "xtask", "devhost"]
 
 # Our copy of nih-plug's egui editor crate, with the sRGB framebuffer made optional
 # (see vendor/nih_plug_egui and plugin/src/gl_probe.rs), and of nih-plug itself, with two

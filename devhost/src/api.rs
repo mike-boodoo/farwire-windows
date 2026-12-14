@@ -1,0 +1,601 @@
+//! The dev server's JSON API: the state of every virtual DAW, and what the browser
+//! window can do to them.
+//!
+//! GET  /api/state                          everything, for the window to draw
+//! POST /api/daws                           {name?, person?, rate?, block?}: a new DAW
+//! POST /api/daws/:d                        {name?, master_db?, bpm?, transport?: play|stop|rewind, locate?: seconds}
+//! DELETE /api/daws/:d
+//! GET  /api/daws/:d/listen?from=N          master-bus audio (16-bit stereo), header x-next
+//! POST /api/daws/:d/tracks                 {name?, source?, plugin?: send|receive}
+//! POST /api/daws/:d/tracks/:t              {name?, gain_db?, pan?, mute?, solo?, source?, add_plugin?: send|receive}
+//! DELETE /api/daws/:d/tracks/:t
+//! POST /api/daws/:d/plugins/:p             parameters, settings and session commands; see `plugin_post`
+//! DELETE /api/daws/:d/plugins/:p
+//! POST /api/session                        {host?: daw id, name?}: one session with every DAW in it
+
+use crate::daw::{Daw, Plugin, Source};
+use farwire::crdt::{Actor, FxKind, OpId};
+use farwire_plugin::shared::{Cmd, Mode, Snapshot};
+use parking_lot::Mutex;
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+pub struct App {
+    pub daws: Mutex<Vec<Arc<Daw>>>,
+    pub relay: String,
+    pub default_rate: u32,
+    pub default_block: usize,
+    next_daw: Mutex<u32>,
+}
+
+const PEOPLE: &[&str] = &["Ana", "Ben", "Cleo", "Dev", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lou"];
+
+pub type Reply = Result<Value, (u16, String)>;
+
+fn bad(msg: impl Into<String>) -> (u16, String) {
+    (400, msg.into())
+}
+fn missing(what: &str) -> (u16, String) {
+    (404, format!("no such {what}"))
+}
+
+impl App {
+    pub fn new(relay: String, default_rate: u32, default_block: usize) -> Arc<App> {
+        Arc::new(App { daws: Mutex::new(Vec::new()), relay, default_rate, default_block, next_daw: Mutex::new(1) })
+    }
+
+    pub fn daw(&self, id: u32) -> Option<Arc<Daw>> {
+        self.daws.lock().iter().find(|d| d.id == id).cloned()
+    }
+
+    pub fn add_daw(&self, name: Option<&str>, person: Option<&str>, rate: Option<u32>, block: Option<usize>) -> Arc<Daw> {
+        let id = {
+            let mut n = self.next_daw.lock();
+            let id = *n;
+            *n += 1;
+            id
+        };
+        let person = person.map(str::trim).filter(|p| !p.is_empty()).map(String::from).unwrap_or_else(|| {
+            let p = PEOPLE[(id as usize - 1) % PEOPLE.len()];
+            if id as usize > PEOPLE.len() {
+                format!("{p} {}", (id as usize - 1) / PEOPLE.len() + 1)
+            } else {
+                p.to_string()
+            }
+        });
+        let name = name.map(str::trim).filter(|n| !n.is_empty()).map(String::from).unwrap_or_else(|| format!("DAW {id} ({person})"));
+        let daw = Daw::start(id, name, person, rate.unwrap_or(self.default_rate), block.unwrap_or(self.default_block), self.relay.clone());
+        self.daws.lock().push(daw.clone());
+        daw
+    }
+
+    pub fn remove_daw(&self, id: u32) -> bool {
+        let d = {
+            let mut daws = self.daws.lock();
+            let Some(i) = daws.iter().position(|d| d.id == id) else { return false };
+            daws.remove(i)
+        };
+        d.shut_down();
+        true
+    }
+
+    /// A DAW set up the usual way: the first gets a track that sends a tone, the rest
+    /// a track that receives.
+    pub fn add_starter_daw(&self) -> Arc<Daw> {
+        let first = self.daws.lock().is_empty();
+        let daw = self.add_daw(None, None, None, None);
+        if first {
+            let t = daw.add_track("Guitar", Source::Tone { freq: 220.0, level_db: -12.0 });
+            let _ = daw.add_plugin(t, Mode::Send);
+        } else {
+            let t = daw.add_track("Remote", Source::Silence);
+            let _ = daw.add_plugin(t, Mode::Receive);
+        }
+        daw
+    }
+
+    pub fn state(&self) -> Value {
+        let daws: Vec<Value> = self.daws.lock().iter().map(|d| daw_json(d)).collect();
+        json!({ "relay": self.relay, "daws": daws })
+    }
+
+    // ---------------------------------------------------------------- routes
+    pub fn route(self: &Arc<Self>, method: &str, path: &[&str], body: &Value) -> Reply {
+        match (method, path) {
+            ("GET", ["state"]) => Ok(self.state()),
+            ("POST", ["daws"]) => {
+                let d = self.add_daw(
+                    body["name"].as_str(),
+                    body["person"].as_str(),
+                    body["rate"].as_u64().map(|r| r as u32),
+                    body["block"].as_u64().map(|b| b as usize),
+                );
+                Ok(json!({ "id": d.id }))
+            }
+            ("POST", ["daws", "starter"]) => Ok(json!({ "id": self.add_starter_daw().id })),
+            ("POST", ["daws", d]) => self.daw_post(&*self.daw_of(d)?, body),
+            ("DELETE", ["daws", d]) => {
+                if self.remove_daw(parse_id(d)?) {
+                    Ok(json!({}))
+                } else {
+                    Err(missing("DAW"))
+                }
+            }
+            ("POST", ["daws", d, "tracks"]) => {
+                let daw = self.daw_of(d)?;
+                let source = match body.get("source") {
+                    Some(s) if !s.is_null() => parse_source(s, daw.rate)?,
+                    _ => Source::Silence,
+                };
+                let t = daw.add_track(body["name"].as_str().unwrap_or(""), source);
+                let plugin = match body["plugin"].as_str() {
+                    Some(m) => Some(daw.add_plugin(t, parse_mode(m)?).map_err(bad)?),
+                    None => None,
+                };
+                Ok(json!({ "id": t, "plugin": plugin }))
+            }
+            ("POST", ["daws", d, "tracks", t]) => track_post(&*self.daw_of(d)?, parse_id(t)?, body),
+            ("DELETE", ["daws", d, "tracks", t]) => {
+                let daw = self.daw_of(d)?;
+                let t = parse_id(t)?;
+                let mut m = daw.mixer.lock();
+                let before = m.tracks.len();
+                m.tracks.retain(|x| x.id != t);
+                if m.tracks.len() == before {
+                    return Err(missing("track"));
+                }
+                Ok(json!({}))
+            }
+            ("POST", ["daws", d, "plugins", p]) => plugin_post(&*self.daw_of(d)?, parse_id(p)?, body),
+            ("DELETE", ["daws", d, "plugins", p]) => {
+                let daw = self.daw_of(d)?;
+                let p = parse_id(p)?;
+                let mut m = daw.mixer.lock();
+                for t in m.tracks.iter_mut() {
+                    if let Some(i) = t.plugins.iter().position(|x| x.id == p) {
+                        t.plugins.remove(i);
+                        return Ok(json!({}));
+                    }
+                }
+                Err(missing("plugin"))
+            }
+            ("POST", ["session"]) => {
+                let host = body["host"].as_u64().map(|h| h as u32);
+                let name = body["name"].as_str().unwrap_or("dev session").to_string();
+                let app = self.clone();
+                std::thread::spawn(move || {
+                    if let Err(e) = app.session_for_all(host, &name) {
+                        eprintln!("session: {e}");
+                    }
+                });
+                Ok(json!({}))
+            }
+            _ => Err(missing("route")),
+        }
+    }
+
+    fn daw_of(&self, id: &str) -> Result<Arc<Daw>, (u16, String)> {
+        self.daw(parse_id(id)?).ok_or_else(|| missing("DAW"))
+    }
+
+    fn daw_post(&self, daw: &Daw, body: &Value) -> Reply {
+        if let Some(n) = body["name"].as_str() {
+            *daw.name.lock() = n.to_string();
+        }
+        if let Some(db) = body["master_db"].as_f64() {
+            daw.mixer.lock().master_db = (db as f32).clamp(-96.0, 12.0);
+        }
+        if let Some(b) = body["bpm"].as_f64() {
+            daw.bpm.set((b as f32).clamp(20.0, 400.0));
+        }
+        if let Some(s) = body["locate"].as_f64() {
+            daw.pos.store((s.max(0.0) * daw.rate as f64) as i64, Ordering::Relaxed);
+        }
+        match body["transport"].as_str() {
+            Some("play") => daw.playing.store(true, Ordering::Relaxed),
+            Some("stop") => daw.playing.store(false, Ordering::Relaxed),
+            Some("rewind") => daw.pos.store(0, Ordering::Relaxed),
+            Some(other) => return Err(bad(format!("transport: {other}?"))),
+            None => {}
+        }
+        Ok(json!({}))
+    }
+
+    /// Has every farwire instance, in every DAW, join one session: the one the host
+    /// DAW's first instance (a Send one if it has one) is in and can invite to, or else
+    /// a new one it starts. Receive instances then pick up the first channel someone
+    /// else owns.
+    pub fn session_for_all(&self, host: Option<u32>, name: &str) -> Result<(), String> {
+        let daws = self.daws.lock().clone();
+        let host_daw = match host {
+            Some(h) => daws.iter().find(|d| d.id == h).cloned().ok_or("no such DAW")?,
+            None => daws.iter().find(|d| !d.mixer.lock().tracks.iter().all(|t| t.plugins.is_empty())).cloned().ok_or("no DAW has a farwire instance")?,
+        };
+        let (host_shared, host_config) = {
+            let m = host_daw.mixer.lock();
+            let all: Vec<&Plugin> = m.tracks.iter().flat_map(|t| t.plugins.iter()).collect();
+            let p = all.iter().find(|p| p.params.mode() == Mode::Send).or(all.first()).ok_or("the host DAW has no farwire instance")?;
+            (p.shared.clone(), p.config.clone())
+        };
+        let in_session = host_shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.invite_link.is_some());
+        if !in_session {
+            host_shared.send(Cmd::CreateRoom(name.to_string()));
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let link = loop {
+            let link = host_shared.snapshot.lock().room.as_ref().filter(|r| r.is_member).and_then(|r| r.invite_link.clone());
+            if let Some(l) = link {
+                break l;
+            }
+            if Instant::now() > deadline {
+                return Err(format!("the session didn't start: {}", host_shared.snapshot.lock().status));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        let room = host_config.read().room.clone();
+        for d in &daws {
+            let m = d.mixer.lock();
+            for p in m.tracks.iter().flat_map(|t| t.plugins.iter()) {
+                if !Arc::ptr_eq(&p.shared, &host_shared) && p.config.read().room != room {
+                    p.shared.send(Cmd::Join(link.clone()));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Runs a few times a second: a Receive instance that nobody pointed at a channel
+    /// plays the first one in its session that someone else owns, as a producer would
+    /// pick it by hand.
+    pub fn follow_channels(&self) {
+        let daws = self.daws.lock().clone();
+        for d in daws {
+            let m = d.mixer.lock();
+            for p in m.tracks.iter().flat_map(|t| t.plugins.iter()) {
+                if p.params.mode() != Mode::Receive || !p.params.auto_receive.load(Ordering::Relaxed) {
+                    continue;
+                }
+                if p.config.read().receive_in_room().is_some() {
+                    continue;
+                }
+                let pick = p.shared.snapshot.lock().channels.iter().find(|c| !c.mine).map(|c| c.id);
+                if let Some(ch) = pick {
+                    let mut c = p.config.write();
+                    c.receive_channel = Some((c.room.clone(), ch));
+                }
+            }
+        }
+    }
+}
+
+fn track_post(daw: &Daw, t: u32, body: &Value) -> Reply {
+    // A WAV file loads before the mixer is locked, so the audio never waits for the disk.
+    let source = match body.get("source") {
+        Some(s) if !s.is_null() => Some(parse_source(s, daw.rate)?),
+        _ => None,
+    };
+    {
+        let mut m = daw.mixer.lock();
+        let tr = m.tracks.iter_mut().find(|x| x.id == t).ok_or_else(|| missing("track"))?;
+        if let Some(s) = source {
+            tr.source = s;
+        }
+        if let Some(n) = body["name"].as_str() {
+            tr.name = n.to_string();
+        }
+        if let Some(g) = body["gain_db"].as_f64() {
+            tr.gain_db = (g as f32).clamp(-96.0, 12.0);
+        }
+        if let Some(p) = body["pan"].as_f64() {
+            tr.pan = (p as f32).clamp(-1.0, 1.0);
+        }
+        if let Some(v) = body["mute"].as_bool() {
+            tr.mute = v;
+        }
+        if let Some(v) = body["solo"].as_bool() {
+            tr.solo = v;
+        }
+    }
+    if let Some(mode) = body["add_plugin"].as_str() {
+        let id = daw.add_plugin(t, parse_mode(mode)?).map_err(bad)?;
+        return Ok(json!({ "plugin": id }));
+    }
+    Ok(json!({}))
+}
+
+/// A farwire instance's parameters, its settings (as typed into its window) and
+/// session commands (as its buttons send them).
+fn plugin_post(daw: &Daw, p: u32, body: &Value) -> Reply {
+    let m = daw.mixer.lock();
+    let pl = m.tracks.iter().flat_map(|t| t.plugins.iter()).find(|x| x.id == p).ok_or_else(|| missing("plugin"))?;
+    let params = &pl.params;
+    if let Some(v) = body["mode"].as_str() {
+        params.set_mode(parse_mode(v)?);
+    }
+    if let Some(v) = body["record"].as_bool() {
+        params.record.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = body["monitor_db"].as_f64() {
+        params.monitor_db.set((v as f32).clamp(-60.0, 12.0));
+    }
+    if let Some(v) = body["jitter_ms"].as_u64() {
+        params.jitter_ms.store((v as u32).clamp(10, 1000), Ordering::Relaxed);
+    }
+    if let Some(v) = body["input_thru"].as_bool() {
+        params.input_thru.store(v, Ordering::Relaxed);
+    }
+    if let Some(v) = body["bypass"].as_bool() {
+        params.bypass.store(v, Ordering::Relaxed);
+    }
+    {
+        let mut c = pl.config.write();
+        if let Some(v) = body["relay"].as_str() {
+            c.relay = v.trim().to_string();
+        }
+        if let Some(v) = body["display_name"].as_str() {
+            c.display_name = v.trim().to_string();
+        }
+        if let Some(v) = body["feature_server"].as_str() {
+            c.feature_server = v.trim().to_string();
+        }
+        if let Some(v) = body["feature_token"].as_str() {
+            c.feature_token = v.trim().to_string();
+        }
+        if let Some(v) = body.get("receive_channel") {
+            if v.is_null() {
+                c.receive_channel = None;
+                params.auto_receive.store(true, Ordering::Relaxed);
+            } else {
+                let id = parse_op(v.as_str().unwrap_or(""))?;
+                c.receive_channel = Some((c.room.clone(), id));
+                params.auto_receive.store(false, Ordering::Relaxed);
+            }
+        }
+    }
+    if let Some(cmd) = body.get("cmd") {
+        pl.shared.send(parse_cmd(cmd)?);
+    }
+    Ok(json!({}))
+}
+
+fn parse_cmd(v: &Value) -> Result<Cmd, (u16, String)> {
+    let s = |k: &str| v[k].as_str().map(String::from).ok_or_else(|| bad(format!("{k}?")));
+    Ok(match v["do"].as_str().unwrap_or("") {
+        "reconnect" => Cmd::Reconnect,
+        "create_room" => Cmd::CreateRoom(s("name")?),
+        "join" => Cmd::Join(s("link")?),
+        "leave" => Cmd::Leave,
+        "admit" => Cmd::Admit(parse_actor(&s("actor")?)?),
+        "deny" => Cmd::Deny(parse_actor(&s("actor")?)?),
+        "remove_member" => Cmd::RemoveMember(parse_actor(&s("actor")?)?),
+        "rename_own" => Cmd::RenameOwn(s("name")?),
+        "new_own_channel" => Cmd::NewOwnChannel,
+        "add_fx" => Cmd::AddFx(match s("kind")?.as_str() {
+            "gain" => FxKind::Gain,
+            "lowpass" => FxKind::LowPass,
+            "highpass" => FxKind::HighPass,
+            k => return Err(bad(format!("effect {k}?"))),
+        }),
+        "set_fx_param" => Cmd::SetFxParam { fx: parse_op(&s("fx")?)?, param: s("param")?, value: v["value"].as_f64().ok_or_else(|| bad("value?"))? as f32 },
+        "remove_fx" => Cmd::RemoveFx(parse_op(&s("fx")?)?),
+        "set_print_gain" => Cmd::SetPrintGain(v["db"].as_f64().ok_or_else(|| bad("db?"))? as f32),
+        other => return Err(bad(format!("command {other}?"))),
+    })
+}
+
+fn parse_source(v: &Value, rate: u32) -> Result<Source, (u16, String)> {
+    let level = v["level_db"].as_f64().unwrap_or(-12.0) as f32;
+    Ok(match v["kind"].as_str().unwrap_or("") {
+        "silence" => Source::Silence,
+        "tone" => Source::Tone { freq: (v["freq"].as_f64().unwrap_or(220.0) as f32).clamp(10.0, 20_000.0), level_db: level },
+        "noise" => Source::Noise { level_db: level },
+        "click" => Source::Click { level_db: level },
+        "wav" => Source::load_wav(v["path"].as_str().unwrap_or(""), rate).map_err(bad)?,
+        k => return Err(bad(format!("source {k}?"))),
+    })
+}
+
+fn parse_mode(s: &str) -> Result<Mode, (u16, String)> {
+    match s {
+        "send" => Ok(Mode::Send),
+        "receive" => Ok(Mode::Receive),
+        _ => Err(bad(format!("mode {s}?"))),
+    }
+}
+
+fn parse_id(s: &str) -> Result<u32, (u16, String)> {
+    s.parse().map_err(|_| bad(format!("{s} isn't an id")))
+}
+
+// ---------------------------------------------------------------- ids as text
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn parse_actor(s: &str) -> Result<Actor, (u16, String)> {
+    if s.len() != 64 {
+        return Err(bad("actor?"));
+    }
+    let mut a = [0u8; 32];
+    for (i, byte) in a.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).map_err(|_| bad("actor?"))?;
+    }
+    Ok(a)
+}
+
+fn op_str(id: &OpId) -> String {
+    format!("{}.{}.{}", id.lamport, hex(&id.actor), id.replica)
+}
+
+fn parse_op(s: &str) -> Result<OpId, (u16, String)> {
+    let mut it = s.split('.');
+    let (Some(l), Some(a), Some(r), None) = (it.next(), it.next(), it.next(), it.next()) else { return Err(bad("id?")) };
+    Ok(OpId { lamport: l.parse().map_err(|_| bad("id?"))?, actor: parse_actor(a)?, replica: r.parse().map_err(|_| bad("id?"))? })
+}
+
+// ---------------------------------------------------------------- state as JSON
+fn daw_json(d: &Daw) -> Value {
+    let m = d.mixer.lock();
+    let tracks: Vec<Value> = m
+        .tracks
+        .iter()
+        .map(|t| {
+            let source = match &t.source {
+                Source::Tone { freq, level_db } => json!({"kind": "tone", "freq": freq, "level_db": level_db}),
+                Source::Noise { level_db } | Source::Click { level_db } => json!({"kind": t.source.kind(), "level_db": level_db}),
+                Source::Wav { path, frames } => json!({"kind": "wav", "path": path, "secs": frames.len() as f64 / d.rate as f64}),
+                Source::Silence => json!({"kind": "silence"}),
+            };
+            json!({
+                "id": t.id, "name": t.name, "source": source, "gain_db": t.gain_db, "pan": t.pan,
+                "mute": t.mute, "solo": t.solo, "peak": t.peak,
+                "plugins": t.plugins.iter().map(plugin_json).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
+    json!({
+        "id": d.id, "name": *d.name.lock(), "person": d.person, "rate": d.rate, "block": d.block,
+        "relay": d.relay(),
+        "playing": d.playing.load(Ordering::Relaxed),
+        "pos_secs": d.pos.load(Ordering::Relaxed) as f64 / d.rate as f64,
+        "bpm": d.bpm.get(), "load": d.load.get(), "xruns": d.xruns.load(Ordering::Relaxed),
+        "master_db": m.master_db, "master_peak": m.master_peak,
+        "tracks": tracks,
+    })
+}
+
+fn plugin_json(p: &Plugin) -> Value {
+    let c = p.config.read().clone();
+    let snap = p.shared.snapshot.lock().clone();
+    let pr = &p.params;
+    json!({
+        "id": p.id,
+        "mode": if pr.mode() == Mode::Receive { "receive" } else { "send" },
+        "record": pr.record.load(Ordering::Relaxed),
+        "monitor_db": pr.monitor_db.get(),
+        "jitter_ms": pr.jitter_ms.load(Ordering::Relaxed),
+        "input_thru": pr.input_thru.load(Ordering::Relaxed),
+        "bypass": pr.bypass.load(Ordering::Relaxed),
+        "auto_receive": pr.auto_receive.load(Ordering::Relaxed),
+        "config": {
+            "relay": c.relay, "display_name": c.display_name, "channel_name": c.channel_name,
+            "room": c.room, "room_name": c.room_name, "feature_server": c.feature_server,
+            "has_feature_token": !c.feature_token.is_empty(),
+            "receive_channel": c.receive_in_room().map(|id| op_str(&id)),
+        },
+        "live_active": p.shared.live_active.load(Ordering::Relaxed),
+        "recording": p.shared.recording.load(Ordering::Relaxed),
+        "dropped": p.shared.dropped.load(Ordering::Relaxed),
+        "underruns": p.shared.underruns.load(Ordering::Relaxed),
+        "feature_status": *p.shared.feature_status.lock(),
+        "messages": *p.shared.messages.lock(),
+        "snapshot": snapshot_json(&snap),
+    })
+}
+
+fn snapshot_json(s: &Snapshot) -> Value {
+    let channel = |c: &farwire_plugin::shared::ChannelView| json!({"id": op_str(&c.id), "name": c.name, "owner": c.owner, "mine": c.mine, "takes": c.takes, "live": c.live});
+    let fx_kind = |k: FxKind| match k {
+        FxKind::Gain => "gain",
+        FxKind::LowPass => "lowpass",
+        FxKind::HighPass => "highpass",
+    };
+    // At most 160 points of waveform; plenty for a strip in the window.
+    let step = (s.peaks.len() / 160).max(1);
+    let peaks: Vec<f32> = s.peaks.chunks(step).map(|c| c.iter().fold(0.0f32, |a, b| a.max(b.abs()))).collect();
+    json!({
+        "connected": s.connected, "status": s.status, "me": s.me,
+        "room": s.room.as_ref().map(|r| json!({
+            "name": r.name, "short_id": r.short_id, "status": r.status, "is_member": r.is_member, "is_host": r.is_host,
+            "invite_link": r.invite_link, "code": r.code,
+            "members": r.members.iter().map(|m| json!({"actor": hex(&m.actor), "name": m.name, "via": m.via, "is_me": m.is_me})).collect::<Vec<_>>(),
+            "removed": r.removed,
+            "knocks": r.knocks.iter().map(|(a, n)| json!({"actor": hex(a), "name": n})).collect::<Vec<_>>(),
+        })),
+        "channels": s.channels.iter().map(channel).collect::<Vec<_>>(),
+        "focus": s.focus.as_ref().map(channel),
+        "fx": s.fx.iter().map(|f| json!({"id": op_str(&f.id), "kind": fx_kind(f.kind), "author": f.author, "can_remove": f.can_remove, "params": f.params})).collect::<Vec<_>>(),
+        "print_gain_db": s.print_gain_db,
+        "takes": s.takes.iter().map(|t| json!({"author": t.author, "start_secs": t.start_secs, "len_secs": t.len_secs, "lossless": t.lossless, "live": t.live})).collect::<Vec<_>>(),
+        "peaks": peaks,
+        "record_status": s.record_status,
+    })
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn wait(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while !done() {
+            assert!(Instant::now() < deadline, "timed out waiting for: {what}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn first_plugin<T>(d: &Daw, f: impl FnOnce(&Plugin) -> T) -> T {
+        let m = d.mixer.lock();
+        f(&m.tracks[0].plugins[0])
+    }
+
+    fn peak(d: &Daw) -> f32 {
+        d.mixer.lock().tracks[0].peak[0]
+    }
+
+    /// Two virtual DAWs, at different sample rates, in one session: what Ana records,
+    /// Ben hears live, then plays from his own timeline once the take is done.
+    #[test]
+    fn two_virtual_daws_share_a_take() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || farwire::net::run_relay(listener, None));
+
+        let app = App::new(relay, 48_000, 256);
+        let ana = app.add_starter_daw();
+        let ben = app.add_daw(None, None, Some(44_100), Some(128));
+        let t = ben.add_track("Remote", Source::Silence);
+        ben.add_plugin(t, Mode::Receive).unwrap();
+        app.session_for_all(None, "test").unwrap();
+        wait("Ben is in Ana's session with her channel picked", 15, || {
+            app.follow_channels();
+            first_plugin(&ben, |p| p.shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.members.len() == 2) && p.config.read().receive_in_room().is_some())
+                || {
+                    // Ana's channel appears once she has one; arm her now so it does.
+                    first_plugin(&ana, |p| p.params.record.store(true, Ordering::Relaxed));
+                    ana.playing.store(true, Ordering::Relaxed);
+                    false
+                }
+        });
+        first_plugin(&ana, |p| p.params.record.store(true, Ordering::Relaxed));
+        ana.playing.store(true, Ordering::Relaxed);
+        wait("Ben hears Ana live", 10, || peak(&ben) > 0.1);
+        std::thread::sleep(Duration::from_millis(1500));
+
+        first_plugin(&ana, |p| p.params.record.store(false, Ordering::Relaxed));
+        ana.playing.store(false, Ordering::Relaxed);
+        wait("Ben has Ana's finished take, lossless", 15, || {
+            first_plugin(&ben, |p| {
+                let s = p.shared.snapshot.lock();
+                !p.shared.live_active.load(Ordering::Relaxed) && !s.takes.is_empty() && s.takes.iter().all(|t| t.lossless && !t.live)
+            })
+        });
+        let start = first_plugin(&ben, |p| p.shared.snapshot.lock().takes[0].start_secs);
+        wait("Ben's track is quiet with the take over", 5, || peak(&ben) < 0.01);
+
+        // Ben plays his transport across the take, as a producer would.
+        ben.pos.store(((start + 0.5) * 44_100.0) as i64, Ordering::Relaxed);
+        ben.playing.store(true, Ordering::Relaxed);
+        wait("Ben plays the take from his timeline", 5, || peak(&ben) > 0.1);
+        first_plugin(&ben, |p| {
+            assert_eq!(p.shared.underruns.load(Ordering::Relaxed), 0);
+            assert_eq!(p.shared.snapshot.lock().takes[0].author, "Ana");
+        });
+        app.remove_daw(ana.id);
+        app.remove_daw(ben.id);
+    }
+}

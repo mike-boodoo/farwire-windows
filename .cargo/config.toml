@@ -1,2 +1,4 @@
 [alias]
 xtask = "run --package xtask --release --"
+# Virtual DAWs in a browser window: see devhost/ and the README's "Dev server" section.
+dev = "run --package farwire-devhost --release --"

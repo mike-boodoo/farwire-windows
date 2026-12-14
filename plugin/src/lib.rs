@@ -10,26 +10,23 @@ pub mod engine;
 pub mod feature;
 pub mod module_key;
 pub mod gl_probe;
+pub mod host;
 pub mod identity;
 pub mod rt;
 pub mod shared;
 
-use engine::{Engine, EngineIo};
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
-use rt::{BlockInfo, RtState};
+use rt::BlockInfo;
 use shared::{Config, Mode, Shared};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 pub struct Farwire {
     params: Arc<FarwireParams>,
     shared: Arc<Shared>,
-    rt: Option<RtState>,
-    feature: Option<feature::FeatureInsert>,
-    engine_stop: Option<Arc<AtomicBool>>,
-    feature_stop: Option<Arc<AtomicBool>>,
+    /// The audio-thread state and the threads behind it; see `host.rs`.
+    running: Option<host::Running>,
     gains: Vec<f32>,
 }
 
@@ -88,25 +85,7 @@ impl Default for FarwireParams {
 
 impl Default for Farwire {
     fn default() -> Self {
-        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), rt: None, feature: None, engine_stop: None, feature_stop: None, gains: Vec::new() }
-    }
-}
-
-impl Farwire {
-    fn stop_engine(&mut self) {
-        if let Some(stop) = self.engine_stop.take() {
-            // The thread finishes any take in progress and exits on its own.
-            stop.store(true, Ordering::Relaxed);
-        }
-        if let Some(stop) = self.feature_stop.take() {
-            stop.store(true, Ordering::Relaxed);
-        }
-    }
-}
-
-impl Drop for Farwire {
-    fn drop(&mut self) {
-        self.stop_engine();
+        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), running: None, gains: Vec::new() }
     }
 }
 
@@ -184,60 +163,30 @@ impl Plugin for Farwire {
     }
 
     fn initialize(&mut self, _layout: &AudioIOLayout, buffer_config: &BufferConfig, _context: &mut impl InitContext<Self>) -> bool {
-        self.stop_engine();
+        // Dropping the old instance stops its threads; the network thread finishes any take in progress.
+        self.running = None;
         let rate = buffer_config.sample_rate.round().max(1.0) as u32;
         let max_block = buffer_config.max_buffer_size.max(1) as usize;
-        let (to_net_size, live_size) = rt::ring_sizes(rate);
-        let (to_net, from_rt) = rtrb::RingBuffer::new(to_net_size);
-        let (live_tx, live_rx) = rtrb::RingBuffer::new(live_size);
-
-        self.rt = Some(RtState::new(self.shared.clone(), to_net, live_rx, rate, max_block));
         self.gains = vec![1.0; max_block];
-        // Every preloaded feature is allocated now, so the server can swap them in at any time.
-        // Modules (code from the server) arrive through a ring set up now, too.
-        let loader = match module_key::trusted() {
-            Ok(key) => {
-                let (loader, side) = feature::module_link(key, rate, max_block);
-                self.feature = Some(feature::FeatureInsert::new(rate).with_modules(side));
-                Some(loader)
-            }
-            Err(e) => {
-                nih_error!("farwire: modules are off: {e}");
-                self.feature = Some(feature::FeatureInsert::new(rate));
-                None
-            }
-        };
-
+        apply_env_setup(&self.params.config, &self.shared);
         let params = self.params.clone();
-        let engine = Engine::new(
+        self.running = host::Running::start(
             self.shared.clone(),
             self.params.config.clone(),
             Box::new(move || params.mode.value()),
-            EngineIo { from_rt, live: live_tx },
-            rate,
             identity::load_or_create(),
+            rate,
+            max_block,
         );
-        apply_env_setup(&self.params.config, &self.shared);
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread_stop = stop.clone();
-        let spawned = std::thread::Builder::new().name("farwire-net".into()).spawn(move || engine.run(thread_stop));
-        if spawned.is_err() {
+        if self.running.is_none() {
             nih_error!("farwire: could not start the network thread");
             return false;
         }
-        self.engine_stop = Some(stop);
-
-        let feature_stop = Arc::new(AtomicBool::new(false));
-        let (shared, config, thread_stop) = (self.shared.clone(), self.params.config.clone(), feature_stop.clone());
-        if std::thread::Builder::new().name("farwire-feature".into()).spawn(move || feature::run_poller(shared, config, thread_stop, loader)).is_err() {
-            nih_error!("farwire: could not start the feature thread");
-        }
-        self.feature_stop = Some(feature_stop);
         true
     }
 
     fn process(&mut self, buffer: &mut Buffer, _aux: &mut AuxiliaryBuffers, context: &mut impl ProcessContext<Self>) -> ProcessStatus {
-        let Some(rt) = self.rt.as_mut() else { return ProcessStatus::Normal };
+        let Some(running) = self.running.as_mut() else { return ProcessStatus::Normal };
         let n = buffer.samples();
         if n == 0 || n > self.gains.len() {
             return ProcessStatus::Normal;
@@ -253,10 +202,7 @@ impl Plugin for Farwire {
             jitter_samples: (self.params.jitter_ms.value() as f32 * rate / 1000.0) as usize,
             input_thru: self.params.input_thru.value(),
         };
-        rt.process(buffer.as_slice(), &info, &self.gains[..n]);
-        if let Some(fx) = self.feature.as_mut() {
-            fx.process(buffer.as_slice(), &self.shared.feature);
-        }
+        running.process(buffer.as_slice(), &info, &self.gains[..n]);
         ProcessStatus::Normal
     }
 }
