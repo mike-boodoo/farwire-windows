@@ -16,6 +16,8 @@
   and requires a write token for every change; it can also require a read token. The
   plugin has a "Feature token" box and accepts `https://` addresses; `push` and `say`
   take `--token` and `--ca`, or `FARWIRE_FEATURE_TOKEN` and `FARWIRE_FEATURE_CA`.
+- CI announces each build on `main` (and each release tag) in the plugin's banner, once
+  the `FARWIRE_FEATURE_SERVER` variable and `FARWIRE_FEATURE_TOKEN` secret are set.
 
 ## 0.1.1
 

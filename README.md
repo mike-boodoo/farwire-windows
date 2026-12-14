@@ -127,6 +127,55 @@ plugin picks up changes within a second, while it's open.
 or start the server with `--messages messages.txt` and edit that file (one
 message per line). Up to 20 messages of up to 200 characters each.
 
+CI announces every build this way: the `announce` job in
+`.github/workflows/build.yml` runs after all three builds pass on `main` (and on
+release tags) and posts "farwire build N deployed (sha)" plus the commit's subject
+to the banner. To turn it on, add in the repository's Settings → Secrets and
+variables → Actions:
+
+- variable `FARWIRE_FEATURE_SERVER`: the server's address, reachable from GitHub's runners (e.g. `https://features.example.com:7450`)
+- secret `FARWIRE_FEATURE_TOKEN`: its write token
+- optional variable `FARWIRE_DEPLOY_FEATURE`: also swap the effect on each deploy, e.g. `feature=reverb mix=0.3`
+- optional variable `FARWIRE_FEATURE_CA`: the server's certificate (PEM text), if it is self-signed
+
+Without `FARWIRE_FEATURE_SERVER` the job is skipped.
+
+### HTTPS and tokens
+
+- **Write token.** Changing the feature or the messages always needs the write
+  token (`Authorization: Bearer <token>`). Without `--token` the server makes a
+  random one and prints it. Plugins never need it.
+- **Read token (optional).** With `--read-token T`, reading needs `T` (or the
+  write token) as well. Put it in the plugin's **Feature token** box or
+  `FARWIRE_FEATURE_TOKEN`. Without it, anyone who can reach the server can read.
+- **HTTPS with a real certificate.** `--cert fullchain.pem --key privkey.pem`
+  (e.g. from Let's Encrypt). Plugins use `https://host:7450`, and the usual
+  public certificate authorities are trusted. A reverse proxy or tunnel that
+  terminates TLS works too: point plugins at its `https://` address (port 443 by default).
+- **HTTPS for a dev box.** `--self-signed cert.pem [--name devbox.lan]` makes a
+  certificate for `localhost`, `127.0.0.1` and each `--name`, and writes it to
+  `cert.pem`. Copy that file to each machine that talks to the server and set
+  `FARWIRE_FEATURE_CA=/path/to/cert.pem` (for the plugin and for `push`/`say`, or
+  `--ca` on `push`/`say`, or `curl --cacert`).
+- Over plain HTTP tokens travel in the clear, and the server warns when it listens
+  on a non-local address without TLS. Use HTTPS, or a tunnel such as
+  `ssh -L 7450:localhost:7450 devbox` and `127.0.0.1:7450`.
+- The plugin shows `(secure)` after the address when it's talking HTTPS, and
+  "refused the token" when the server wants a token it doesn't have.
+
+### Banner messages
+
+The same server can scroll messages across the top of the plugin window, like
+a news ticker: deploy notices, a message of the day, session times. The
+plugin picks up changes within a second, while it's open.
+
+    feature-server say host:7450 "Build 143 deployed" "Session at 8pm"
+    feature-server say host:7450                      # clears the banner
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary $'first\nsecond' http://host:7450/messages
+
+or start the server with `--messages messages.txt` and edit that file (one
+message per line). Up to 20 messages of up to 200 characters each.
+
 A CI/CD pipeline can drive both at the end of a deploy, for example as a
 GitHub Actions step. `FARWIRE_FEATURE_SERVER` is a repository variable (an
 `https://` address the runner can reach) and `FARWIRE_FEATURE_TOKEN` a
