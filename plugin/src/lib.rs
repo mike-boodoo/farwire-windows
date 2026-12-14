@@ -112,7 +112,8 @@ impl Drop for Farwire {
 /// Headless setup for render servers and automated tests: when the project has no
 /// session saved, `FARWIRE_RELAY`, `FARWIRE_NAME` and `FARWIRE_JOIN` (an invite link or
 /// code) fill it in, `FARWIRE_RECEIVE` names the channel Receive mode plays, and
-/// `FARWIRE_FEATURE_SERVER` names the feature server that picks the preloaded effect.
+/// `FARWIRE_FEATURE_SERVER` (with `FARWIRE_FEATURE_TOKEN`) names the feature server that
+/// picks the preloaded effect.
 /// A session saved in the project always wins.
 fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
     let join = {
@@ -125,6 +126,11 @@ fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
         if c.feature_server.is_empty() {
             if let Ok(addr) = std::env::var("FARWIRE_FEATURE_SERVER") {
                 c.feature_server = addr;
+            }
+        }
+        if c.feature_token.is_empty() {
+            if let Ok(token) = std::env::var("FARWIRE_FEATURE_TOKEN") {
+                c.feature_token = token;
             }
         }
         if c.display_name.is_empty() {

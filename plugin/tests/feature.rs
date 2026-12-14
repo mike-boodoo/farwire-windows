@@ -1,5 +1,5 @@
 //! A feature server swapping the plugin's preloaded reverb in and out while audio runs.
-use farwire::feature::{self, FeatureKind, FeatureSpec, FeatureState};
+use farwire::feature::{self, FeatureKind, FeatureSpec, FeatureState, ServerOptions};
 use farwire_plugin::feature::{run_poller, FeatureInsert};
 use farwire_plugin::shared::{Config, Shared};
 use parking_lot::RwLock;
@@ -67,7 +67,7 @@ fn server_swaps_the_preloaded_reverb_in_and_out_of_running_audio() {
     let addr = listener.local_addr().unwrap().to_string();
     let state = FeatureState::new(FeatureSpec { kind: FeatureKind::None, ..FeatureSpec::default() });
     let s = state.clone();
-    std::thread::spawn(move || feature::serve(listener, s, false));
+    std::thread::spawn(move || feature::serve(listener, s, ServerOptions::new("w")));
 
     let shared = Shared::new();
     let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
@@ -132,7 +132,7 @@ fn banner_messages_follow_the_server_and_survive_an_outage() {
     let addr = listener.local_addr().unwrap().to_string();
     let state = FeatureState::new(FeatureSpec::default());
     let s = state.clone();
-    std::thread::spawn(move || feature::serve(listener, s, false));
+    std::thread::spawn(move || feature::serve(listener, s, ServerOptions::new("w")));
 
     let shared = Shared::new();
     let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
@@ -170,4 +170,49 @@ fn banner_messages_follow_the_server_and_survive_an_outage() {
     wait_for(&[]);
     stop.store(true, Ordering::Relaxed);
     poller.join().unwrap();
+}
+
+#[test]
+fn the_plugin_sends_its_token_and_speaks_https() {
+    // A server that needs a token to read, over https with a self-signed certificate.
+    let (tls, pem) = feature::tls_self_signed(&["127.0.0.1".into()]).unwrap();
+    let ca = std::env::temp_dir().join(format!("farwire-plugin-ca-{}.pem", std::process::id()));
+    std::fs::write(&ca, pem).unwrap();
+    // Only https endpoints read this, so it doesn't disturb the other tests.
+    std::env::set_var("FARWIRE_FEATURE_CA", &ca);
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("https://{}", listener.local_addr().unwrap());
+    let state = FeatureState::new(FeatureSpec::preloaded_reverb());
+    let s = state.clone();
+    let opts = ServerOptions { read_token: Some("listen".into()), tls: Some(tls), ..ServerOptions::new("w") };
+    std::thread::spawn(move || feature::serve(listener, s, opts));
+    state.set_messages("Secure banner");
+
+    let shared = Shared::new();
+    let config = Arc::new(RwLock::new(Config { feature_server: url.clone(), feature_token: "wrong".into(), ..Config::default() }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+    let wait = |what: &str| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !shared.feature_status.lock().contains(what) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(shared.feature_status.lock().contains(what), "{}", shared.feature_status.lock());
+    };
+
+    // Wrong token: refused, nothing swapped in, no banner.
+    wait("refused the token");
+    assert_eq!(shared.feature.kind(), FeatureKind::None);
+    assert!(shared.messages.lock().is_empty());
+
+    // The right token: the reverb and the banner arrive over https.
+    config.write().feature_token = "listen".into();
+    wait("(secure)");
+    assert_eq!(shared.feature.kind(), FeatureKind::Reverb);
+    assert_eq!(*shared.messages.lock(), vec!["Secure banner"]);
+
+    stop.store(true, Ordering::Relaxed);
+    poller.join().unwrap();
+    let _ = std::fs::remove_file(&ca);
 }

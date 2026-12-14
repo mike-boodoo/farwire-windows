@@ -49,10 +49,14 @@ pub struct Config {
     pub own_channel: Option<(String, OpId)>,
     /// The channel this instance plays in Receive mode, and the room it lives in.
     pub receive_channel: Option<(String, OpId)>,
-    /// A farwire feature server (`host:port` or `http://host:port`) that picks which
+    /// A farwire feature server (`host:port`, `http://host:port` or `https://host`) that picks which
     /// preloaded effect runs on this track. Empty: none.
     #[serde(default)]
     pub feature_server: String,
+    /// Token for a feature server that requires one to read (its read or write token).
+    /// Saved with the project, like the invite secret.
+    #[serde(default)]
+    pub feature_token: String,
 }
 
 impl Config {

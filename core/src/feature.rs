@@ -6,8 +6,8 @@
 //! of every running plugin from wherever the server runs (a dev box, a cloud
 //! environment, a laptop) without rebuilding or reloading anything.
 //!
-//! The wire format is plain HTTP/1.0 with a small text body, so it can be
-//! driven with curl and read by eye:
+//! The wire format is HTTP/1.0 (plain, or over TLS when the server is given a
+//! certificate) with a small text body, so it can be driven with curl and read by eye:
 //!
 //! ```text
 //! feature = reverb
@@ -23,12 +23,18 @@
 //! * `GET  /messages` returns the banner messages the plugin scrolls across its
 //!   window, one per line (after a `# version N` line).
 //! * `POST /messages` replaces them: one message per line; an empty body clears them.
+//!
+//! Changes (`POST`/`PUT`) need the server's write token as `Authorization: Bearer
+//! <token>`. A server can also require a read token for `GET`s.
 
 use crate::reverb::ReverbParams;
+use rustls::pki_types::pem::PemObject;
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, ServerConfig, ServerConnection, StreamOwned};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -167,48 +173,168 @@ impl FeatureSpec {
 
 // ---- client ---------------------------------------------------------------
 
-/// `host:port`, `http://host:port` or `http://host:port/path` -> (host:port, path).
-fn split_addr(addr: &str) -> (String, String) {
-    let a = addr.trim();
-    let a = a.strip_prefix("http://").unwrap_or(a);
-    let (hostport, path) = match a.find('/') {
-        Some(i) => (&a[..i], &a[i..]),
-        None => (a, "/feature"),
+/// Where a feature server is, and how to talk to it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Endpoint {
+    /// `host:port`, `http://host[:port]` or `https://host[:port]`, optionally with a path.
+    /// Without a port, http uses 7450 and https uses 443.
+    pub url: String,
+    /// Sent as `Authorization: Bearer <token>` when not empty.
+    pub token: String,
+    /// Extra certificates (PEM) to trust for https, e.g. a self-signed server's.
+    /// The usual public certificate authorities are always trusted.
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Endpoint {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self { url: url.into(), ..Self::default() }
+    }
+
+    pub fn with_token(mut self, token: impl Into<String>) -> Self {
+        self.token = token.into();
+        self
+    }
+
+    pub fn with_ca_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.ca_file = Some(path.into());
+        self
+    }
+
+    pub fn is_https(&self) -> bool {
+        self.url.trim().to_ascii_lowercase().starts_with("https://")
+    }
+}
+
+struct Target {
+    tls: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_url(url: &str) -> Result<Target, String> {
+    let u = url.trim();
+    let lower = u.to_ascii_lowercase();
+    let (tls, rest) = if lower.starts_with("https://") {
+        (true, &u[8..])
+    } else if lower.starts_with("http://") {
+        (false, &u[7..])
+    } else if lower.contains("://") {
+        return Err(format!("unsupported address `{u}`: use http:// or https://"));
+    } else {
+        (false, u)
+    };
+    let (hostport, path) = match rest.find('/') {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, "/feature"),
     };
     let path = if path == "/" { "/feature" } else { path };
-    let hostport = if hostport.contains(':') { hostport.to_string() } else { format!("{hostport}:{DEFAULT_PORT}") };
-    (hostport, path.to_string())
-}
-
-fn request(addr: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
-    let (hostport, path) = split_addr(addr);
-    request_path(addr, &hostport, &path, method, body, timeout)
-}
-
-/// The same server as `addr`, at another path.
-fn request_at(addr: &str, path: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
-    let (hostport, _) = split_addr(addr);
-    request_path(addr, &hostport, path, method, body, timeout)
-}
-
-fn request_path(addr: &str, hostport: &str, path: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
-    if addr.trim().starts_with("https://") {
-        return Err("https is not supported; use http:// (e.g. through an SSH tunnel)".into());
+    let default_port = if tls { 443 } else { DEFAULT_PORT };
+    let bad_port = |p: &str| format!("bad port `{p}` in `{u}`");
+    let (host, port) = if let Some(v6) = hostport.strip_prefix('[') {
+        let (h, after) = v6.split_once(']').ok_or_else(|| format!("bad address `{u}`"))?;
+        let port = match after.strip_prefix(':') {
+            Some(p) => p.parse().map_err(|_| bad_port(p))?,
+            None => default_port,
+        };
+        (h.to_string(), port)
+    } else {
+        match hostport.rsplit_once(':') {
+            Some((h, p)) => (h.to_string(), p.parse().map_err(|_| bad_port(p))?),
+            None => (hostport.to_string(), default_port),
+        }
+    };
+    if host.is_empty() {
+        return Err(format!("no host in `{u}`"));
     }
-    let sock = hostport
-        .to_socket_addrs()
-        .map_err(|e| format!("can't resolve {hostport}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("can't resolve {hostport}"))?;
-    let mut s = TcpStream::connect_timeout(&sock, timeout).map_err(|e| format!("can't reach {hostport}: {e}"))?;
-    let _ = s.set_read_timeout(Some(timeout));
-    let _ = s.set_write_timeout(Some(timeout));
-    let req = format!("{method} {path} HTTP/1.0\r\nHost: {hostport}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
-    s.write_all(req.as_bytes()).map_err(|e| format!("send failed: {e}"))?;
+    Ok(Target { tls, host, port, path: path.to_string() })
+}
+
+/// rustls with the `ring` backend. rustls marks it deprecated only because ring has no
+/// post-quantum key exchange; the alternative (aws-lc-rs) needs CMake and NASM to build
+/// on Windows, which would make the plugin much harder to build there.
+#[allow(deprecated)]
+fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Public roots, plus the certificates in `ca_file` if given.
+fn client_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+    static PUBLIC: OnceLock<Arc<ClientConfig>> = OnceLock::new();
+    let build = |roots: RootCertStore| -> Result<Arc<ClientConfig>, String> {
+        Ok(Arc::new(
+            ClientConfig::builder_with_provider(ring())
+                .with_safe_default_protocol_versions()
+                .map_err(|e| e.to_string())?
+                .with_root_certificates(roots)
+                .with_no_client_auth(),
+        ))
+    };
+    let public = || RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    match ca_file {
+        None => {
+            if let Some(cfg) = PUBLIC.get() {
+                return Ok(cfg.clone());
+            }
+            let cfg = build(public())?;
+            Ok(PUBLIC.get_or_init(|| cfg).clone())
+        }
+        Some(path) => {
+            let mut roots = public();
+            let certs = CertificateDer::pem_file_iter(path).map_err(|e| format!("can't read {}: {e}", path.display()))?;
+            let mut added = 0;
+            for cert in certs {
+                let cert = cert.map_err(|e| format!("bad certificate in {}: {e}", path.display()))?;
+                roots.add(cert).map_err(|e| format!("can't trust a certificate in {}: {e}", path.display()))?;
+                added += 1;
+            }
+            if added == 0 {
+                return Err(format!("no certificates in {}", path.display()));
+            }
+            build(roots)
+        }
+    }
+}
+
+fn exchange(s: &mut (impl Read + Write), req: &[u8]) -> Result<Vec<u8>, String> {
+    s.write_all(req).and_then(|_| s.flush()).map_err(|e| format!("send failed: {e}"))?;
     let mut resp = Vec::new();
-    s.take(64 * 1024).read_to_end(&mut resp).map_err(|e| format!("read failed: {e}"))?;
-    let resp = String::from_utf8_lossy(&resp);
-    let (head, body) = resp.split_once("\r\n\r\n").ok_or("malformed response")?;
+    match Read::by_ref(s).take(64 * 1024).read_to_end(&mut resp) {
+        Ok(_) => Ok(resp),
+        // A peer that closes without a TLS close_notify, after answering in full.
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => Ok(resp),
+        Err(e) => Err(format!("read failed: {e}")),
+    }
+}
+
+/// Sends one request to `ep`, at `path` or else at the path in its URL.
+fn request(ep: &Endpoint, path: Option<&str>, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
+    let t = parse_url(&ep.url)?;
+    let path = path.unwrap_or(&t.path);
+    let shown = format!("{}:{}", t.host, t.port);
+    let sock = (t.host.as_str(), t.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("can't resolve {shown}: {e}"))?
+        .next()
+        .ok_or_else(|| format!("can't resolve {shown}"))?;
+    let mut tcp = TcpStream::connect_timeout(&sock, timeout).map_err(|e| format!("can't reach {shown}: {e}"))?;
+    let _ = tcp.set_read_timeout(Some(timeout));
+    let _ = tcp.set_write_timeout(Some(timeout));
+    let auth = if ep.token.is_empty() { String::new() } else { format!("Authorization: Bearer {}\r\n", ep.token.trim()) };
+    let req = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {shown}\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let raw = if t.tls {
+        let name = ServerName::try_from(t.host.clone()).map_err(|_| format!("bad host name `{}`", t.host))?;
+        let conn = ClientConnection::new(client_config(ep.ca_file.as_deref())?, name).map_err(|e| e.to_string())?;
+        exchange(&mut StreamOwned::new(conn, tcp), req.as_bytes())?
+    } else {
+        exchange(&mut tcp, req.as_bytes())?
+    };
+    let resp = String::from_utf8_lossy(&raw);
+    let (head, body) = resp.split_once("\r\n\r\n").ok_or("malformed response (is it the right scheme, http or https?)")?;
     let status = head.lines().next().unwrap_or("");
     if status.split_whitespace().nth(1) != Some("200") {
         return Err(format!("server said {}: {}", status.trim(), body.trim()));
@@ -217,21 +343,20 @@ fn request_path(addr: &str, hostport: &str, path: &str, method: &str, body: &str
 }
 
 /// Asks a feature server which feature is active.
-pub fn fetch(addr: &str, timeout: Duration) -> Result<FeatureSpec, String> {
-    FeatureSpec::parse(&request(addr, "GET", "", timeout)?)
+pub fn fetch(ep: &Endpoint, timeout: Duration) -> Result<FeatureSpec, String> {
+    FeatureSpec::parse(&request(ep, None, "GET", "", timeout)?)
 }
 
 /// Swaps the active feature on a server. `changes` uses the same `key = value` lines
 /// (or `key=value` words separated by spaces). Returns what the server now serves.
-pub fn push(addr: &str, changes: &str, timeout: Duration) -> Result<FeatureSpec, String> {
-    let body = changes.split_whitespace().collect::<Vec<_>>().join("\n");
-    let body = if changes.contains('\n') { changes.to_string() } else { body };
-    FeatureSpec::parse(&request(addr, "POST", &body, timeout)?)
+pub fn push(ep: &Endpoint, changes: &str, timeout: Duration) -> Result<FeatureSpec, String> {
+    let body = if changes.contains('\n') { changes.to_string() } else { changes.split_whitespace().collect::<Vec<_>>().join("\n") };
+    FeatureSpec::parse(&request(ep, None, "POST", &body, timeout)?)
 }
 
 /// The banner messages a server is showing. A server without them (404) has none.
-pub fn fetch_messages(addr: &str, timeout: Duration) -> Result<Vec<String>, String> {
-    match request_at(addr, "/messages", "GET", "", timeout) {
+pub fn fetch_messages(ep: &Endpoint, timeout: Duration) -> Result<Vec<String>, String> {
+    match request(ep, Some("/messages"), "GET", "", timeout) {
         Ok(body) => Ok(parse_messages(&body)),
         Err(e) if e.contains(" 404 ") => Ok(Vec::new()),
         Err(e) => Err(e),
@@ -239,8 +364,8 @@ pub fn fetch_messages(addr: &str, timeout: Duration) -> Result<Vec<String>, Stri
 }
 
 /// Replaces a server's banner messages. An empty list clears them.
-pub fn push_messages(addr: &str, messages: &[String], timeout: Duration) -> Result<Vec<String>, String> {
-    Ok(parse_messages(&request_at(addr, "/messages", "POST", &messages.join("\n"), timeout)?))
+pub fn push_messages(ep: &Endpoint, messages: &[String], timeout: Duration) -> Result<Vec<String>, String> {
+    Ok(parse_messages(&request(ep, Some("/messages"), "POST", &messages.join("\n"), timeout)?))
 }
 
 // ---- server ---------------------------------------------------------------
@@ -293,72 +418,173 @@ impl FeatureState {
     }
 }
 
-fn respond(s: &mut TcpStream, code: &str, body: &str) {
-    let _ = write!(s, "HTTP/1.0 {code}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len());
+/// Who may do what on a server, and whether it speaks TLS.
+#[derive(Clone)]
+pub struct ServerOptions {
+    /// Needed to change the feature or the messages.
+    pub write_token: String,
+    /// When set, needed to read them too. The write token can always read.
+    pub read_token: Option<String>,
+    /// Serve https with this configuration; plain http when `None`.
+    pub tls: Option<Arc<ServerConfig>>,
+    pub log: bool,
 }
 
-fn handle(mut s: TcpStream, state: &FeatureState, log: bool) -> io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(5)))?;
-    let mut r = BufReader::new(s.try_clone()?);
-    let mut line = String::new();
-    r.read_line(&mut line)?;
-    let mut parts = line.split_whitespace();
-    let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
-    let mut len = 0usize;
-    loop {
-        let mut h = String::new();
-        if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
-            break;
-        }
-        if let Some((k, v)) = h.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                len = v.trim().parse().unwrap_or(0);
+impl ServerOptions {
+    pub fn new(write_token: impl Into<String>) -> Self {
+        Self { write_token: write_token.into(), read_token: None, tls: None, log: false }
+    }
+}
+
+/// A random token for a server that wasn't given one: 32 characters, 160 bits.
+pub fn generate_token() -> String {
+    let bytes: [u8; 20] = rand::random();
+    data_encoding::BASE32_NOPAD.encode(&bytes).to_ascii_lowercase()
+}
+
+fn server_config(certs: Vec<CertificateDer<'static>>, key: PrivateKeyDer<'static>) -> Result<Arc<ServerConfig>, String> {
+    Ok(Arc::new(
+        ServerConfig::builder_with_provider(ring())
+            .with_safe_default_protocol_versions()
+            .map_err(|e| e.to_string())?
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .map_err(|e| format!("certificate and key don't work together: {e}"))?,
+    ))
+}
+
+/// TLS from a certificate chain and private key in PEM files (e.g. Let's Encrypt's
+/// `fullchain.pem` and `privkey.pem`).
+pub fn tls_from_pem_files(cert: &Path, key: &Path) -> Result<Arc<ServerConfig>, String> {
+    let certs = CertificateDer::pem_file_iter(cert)
+        .map_err(|e| format!("can't read {}: {e}", cert.display()))?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| format!("bad certificate in {}: {e}", cert.display()))?;
+    if certs.is_empty() {
+        return Err(format!("no certificates in {}", cert.display()));
+    }
+    let key = PrivateKeyDer::from_pem_file(key).map_err(|e| format!("can't read a private key from {}: {e}", key.display()))?;
+    server_config(certs, key)
+}
+
+/// A fresh self-signed certificate for `names` (host names or IP addresses).
+/// Returns the server configuration and the certificate in PEM, for clients to trust.
+pub fn tls_self_signed(names: &[String]) -> Result<(Arc<ServerConfig>, String), String> {
+    let ck = rcgen::generate_simple_self_signed(names.to_vec()).map_err(|e| format!("can't make a certificate: {e}"))?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(ck.key_pair.serialize_der()));
+    Ok((server_config(vec![ck.cert.der().clone()], key)?, ck.cert.pem()))
+}
+
+/// Compares in time that doesn't depend on where the strings differ.
+fn token_matches(given: &str, want: &str) -> bool {
+    let (a, b) = (given.as_bytes(), want.as_bytes());
+    !want.is_empty() && a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+fn respond(s: &mut impl Write, code: &str, body: &str) {
+    let auth = if code.starts_with("401") { "WWW-Authenticate: Bearer\r\n" } else { "" };
+    let _ = write!(s, "HTTP/1.0 {code}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{auth}Connection: close\r\n\r\n{body}", body.len());
+    let _ = s.flush();
+}
+
+fn handle(s: &mut (impl Read + Write), state: &FeatureState, opts: &ServerOptions) -> io::Result<()> {
+    let (method, path, token, body) = {
+        let mut r = BufReader::new(&mut *s);
+        let mut line = String::new();
+        r.read_line(&mut line)?;
+        let mut parts = line.split_whitespace();
+        let (method, path) = (parts.next().unwrap_or("").to_string(), parts.next().unwrap_or("").to_string());
+        let mut len = 0usize;
+        let mut token = String::new();
+        loop {
+            let mut h = String::new();
+            if r.read_line(&mut h)? == 0 || h.trim().is_empty() {
+                break;
+            }
+            if let Some((k, v)) = h.split_once(':') {
+                let k = k.trim();
+                if k.eq_ignore_ascii_case("content-length") {
+                    len = v.trim().parse().unwrap_or(usize::MAX);
+                } else if k.eq_ignore_ascii_case("authorization") {
+                    let v = v.trim();
+                    if v.len() > 7 && v[..7].eq_ignore_ascii_case("bearer ") {
+                        token = v[7..].trim().to_string();
+                    }
+                }
             }
         }
-    }
-    if len > 16 * 1024 {
-        respond(&mut s, "413 Payload Too Large", "too large\n");
+        if len > 16 * 1024 {
+            drop(r);
+            respond(s, "413 Payload Too Large", "too large\n");
+            return Ok(());
+        }
+        let mut body = vec![0u8; len];
+        r.read_exact(&mut body)?;
+        (method, path, token, String::from_utf8_lossy(&body).into_owned())
+    };
+    let path = path.split('?').next().unwrap_or("").to_string();
+    let can_write = token_matches(&token, &opts.write_token);
+    let can_read = can_write || opts.read_token.as_deref().map_or(true, |t| token_matches(&token, t));
+    let writing = matches!(method.as_str(), "POST" | "PUT");
+    if (writing && !can_write) || (!writing && !can_read) {
+        if opts.log && !token.is_empty() {
+            println!("refused {method} {path}: wrong token");
+        }
+        let need = if writing { "the write token" } else { "a read or write token" };
+        respond(s, "401 Unauthorized", &format!("{need} is required (Authorization: Bearer <token>)\n"));
         return Ok(());
     }
-    let mut body = vec![0u8; len];
-    r.read_exact(&mut body)?;
-    let body = String::from_utf8_lossy(&body);
-    let path = path.split('?').next().unwrap_or("");
-    match (method.as_str(), path) {
-        ("GET", "/feature") => respond(&mut s, "200 OK", &state.get().to_text()),
+    match (method.as_str(), path.as_str()) {
+        ("GET", "/feature") => respond(s, "200 OK", &state.get().to_text()),
         ("POST" | "PUT", "/feature") => match state.apply(&body) {
             Ok(spec) => {
-                if log {
+                if opts.log {
                     println!("swapped in: {}", spec.summary());
                 }
-                respond(&mut s, "200 OK", &spec.to_text())
+                respond(s, "200 OK", &spec.to_text())
             }
-            Err(e) => respond(&mut s, "400 Bad Request", &format!("{e}\n")),
+            Err(e) => respond(s, "400 Bad Request", &format!("{e}\n")),
         },
-        ("GET", "/messages") => respond(&mut s, "200 OK", &state.messages_text()),
+        ("GET", "/messages") => respond(s, "200 OK", &state.messages_text()),
         ("POST" | "PUT", "/messages") => {
             let (version, list) = state.set_messages(&body);
-            if log {
+            if opts.log {
                 println!("messages v{version}: {}", if list.is_empty() { "(cleared)".to_string() } else { list.join(" | ") });
             }
-            respond(&mut s, "200 OK", &state.messages_text())
+            respond(s, "200 OK", &state.messages_text())
         }
-        ("GET", "/") => respond(&mut s, "200 OK", &format!(
-            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\nGET  /messages the banner messages, one per line\nPOST /messages replace them (empty body clears)\n\nnow serving: {}\nmessages: {}\n",
+        ("GET", "/") => respond(s, "200 OK", &format!(
+            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\nGET  /messages the banner messages, one per line\nPOST /messages replace them (empty body clears)\nChanges need `Authorization: Bearer <write token>`.\n\nnow serving: {}\nmessages: {}\n",
             state.get().summary(),
             state.messages().1.len()
         )),
-        _ => respond(&mut s, "404 Not Found", "try GET /feature\n"),
+        _ => respond(s, "404 Not Found", "try GET /feature\n"),
     }
     Ok(())
 }
 
 /// Serves `state` on `listener` until the process exits. One thread per request.
-pub fn serve(listener: TcpListener, state: FeatureState, log: bool) {
+pub fn serve(listener: TcpListener, state: FeatureState, opts: ServerOptions) {
+    let opts = Arc::new(opts);
     for conn in listener.incoming().flatten() {
-        let state = state.clone();
+        let (state, opts) = (state.clone(), opts.clone());
         thread::spawn(move || {
-            let _ = handle(conn, &state, log);
+            let _ = conn.set_read_timeout(Some(Duration::from_secs(5)));
+            let _ = conn.set_write_timeout(Some(Duration::from_secs(5)));
+            match &opts.tls {
+                Some(cfg) => {
+                    let Ok(tls) = ServerConnection::new(cfg.clone()) else { return };
+                    let mut s = StreamOwned::new(tls, conn);
+                    if handle(&mut s, &state, &opts).is_ok() {
+                        s.conn.send_close_notify();
+                        let _ = s.flush();
+                    }
+                }
+                None => {
+                    let mut conn = conn;
+                    let _ = handle(&mut conn, &state, &opts);
+                }
+            }
         });
     }
 }

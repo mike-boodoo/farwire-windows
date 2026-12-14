@@ -55,8 +55,8 @@ Installation and first-session steps are in [INSTALL.md](INSTALL.md).
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
-- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file).
-- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set.
+- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
+- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
 
 ## Remote features (preloaded effects)
@@ -72,22 +72,47 @@ Run the server where you develop (it starts out serving the reverb):
 
     cargo run --release -p farwire --bin feature-server -- 0.0.0.0:7450 --file feature.txt
 
-Put its address in the plugin's **Feature server** box (`host:7450`), or set
-`FARWIRE_FEATURE_SERVER`. Within a second the plugin shows
-`Feature: reverb (...) v0 from host:7450` and you hear the reverb. Then swap:
+It prints a **write token**; changes need it (set your own with `--token` or
+`FARWIRE_FEATURE_TOKEN`). Put the server's address in the plugin's **Feature
+server** box (`host:7450`), or set `FARWIRE_FEATURE_SERVER`. Within a second the
+plugin shows `Feature: reverb (...) v0 from host:7450` and you hear the reverb.
+Then swap:
 
+    export FARWIRE_FEATURE_TOKEN=<the write token>
     feature-server push host:7450 feature=none
     feature-server push host:7450 feature=reverb mix=0.5 room=0.9
-    curl -X POST --data-binary 'feature = none' http://host:7450/feature
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary 'feature = none' http://host:7450/feature
 
 or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
 leave out keep their values; unknown features are refused.
 
-- The plugin asks once a second (plain HTTP, `GET /feature`). Swaps fade over 50 ms.
+- The plugin asks once a second (`GET /feature`). Swaps fade over 50 ms.
 - The effect's memory is allocated when the plugin starts, so a swap never allocates on the audio thread.
 - If the server stops answering, the last feature keeps running; clearing the box turns it off.
 - It only changes what this track plays. Send mode still records and shares the dry input.
-- Plain HTTP only. To reach a server that isn't on your network, tunnel it, e.g. `ssh -L 7450:localhost:7450 devbox`, then use `127.0.0.1:7450`.
+
+### HTTPS and tokens
+
+- **Write token.** Changing the feature or the messages always needs the write
+  token (`Authorization: Bearer <token>`). Without `--token` the server makes a
+  random one and prints it. Plugins never need it.
+- **Read token (optional).** With `--read-token T`, reading needs `T` (or the
+  write token) as well. Put it in the plugin's **Feature token** box or
+  `FARWIRE_FEATURE_TOKEN`. Without it, anyone who can reach the server can read.
+- **HTTPS with a real certificate.** `--cert fullchain.pem --key privkey.pem`
+  (e.g. from Let's Encrypt). Plugins use `https://host:7450`, and the usual
+  public certificate authorities are trusted. A reverse proxy or tunnel that
+  terminates TLS works too: point plugins at its `https://` address (port 443 by default).
+- **HTTPS for a dev box.** `--self-signed cert.pem [--name devbox.lan]` makes a
+  certificate for `localhost`, `127.0.0.1` and each `--name`, and writes it to
+  `cert.pem`. Copy that file to each machine that talks to the server and set
+  `FARWIRE_FEATURE_CA=/path/to/cert.pem` (for the plugin and for `push`/`say`, or
+  `--ca` on `push`/`say`, or `curl --cacert`).
+- Over plain HTTP tokens travel in the clear, and the server warns when it listens
+  on a non-local address without TLS. Use HTTPS, or a tunnel such as
+  `ssh -L 7450:localhost:7450 devbox` and `127.0.0.1:7450`.
+- The plugin shows `(secure)` after the address when it's talking HTTPS, and
+  "refused the token" when the server wants a token it doesn't have.
 
 ### Banner messages
 
@@ -97,14 +122,15 @@ plugin picks up changes within a second, while it's open.
 
     feature-server say host:7450 "Build 143 deployed" "Session at 8pm"
     feature-server say host:7450                      # clears the banner
-    curl -X POST --data-binary $'first\nsecond' http://host:7450/messages
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary $'first\nsecond' http://host:7450/messages
 
 or start the server with `--messages messages.txt` and edit that file (one
 message per line). Up to 20 messages of up to 200 characters each.
 
 A CI/CD pipeline can drive both at the end of a deploy, for example as a
-GitHub Actions step (`FARWIRE_FEATURE_SERVER` being a repository variable,
-reachable from the runner):
+GitHub Actions step. `FARWIRE_FEATURE_SERVER` is a repository variable (an
+`https://` address the runner can reach) and `FARWIRE_FEATURE_TOKEN` a
+repository secret holding the write token:
 
     - name: Announce the deploy in farwire
       run: |
@@ -112,9 +138,7 @@ reachable from the runner):
         target/release/feature-server say "$FARWIRE_FEATURE_SERVER" "Build ${{ github.run_number }} deployed"
       env:
         FARWIRE_FEATURE_SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
-
-The server has no authentication yet: anyone who can reach it can change the
-feature and the messages, so keep it on a private network or behind a tunnel.
+        FARWIRE_FEATURE_TOKEN: ${{ secrets.FARWIRE_FEATURE_TOKEN }}
 
 ## Sessions
 

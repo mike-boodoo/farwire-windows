@@ -14,7 +14,7 @@
 //! shares is the dry input, as before.
 
 use crate::shared::{Config, Shared};
-use farwire::feature::{self, FeatureKind, FeatureSpec};
+use farwire::feature::{self, Endpoint, FeatureKind, FeatureSpec};
 use farwire::reverb::{Reverb, ReverbParams};
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -122,17 +122,24 @@ impl FeatureInsert {
     }
 }
 
-/// The feature server address: the project's, else `FARWIRE_FEATURE_SERVER`.
-pub fn server_address(config: &RwLock<Config>) -> String {
-    let saved = config.read().feature_server.trim().to_string();
-    if !saved.is_empty() {
-        return saved;
-    }
-    std::env::var("FARWIRE_FEATURE_SERVER").unwrap_or_default().trim().to_string()
+/// How to reach the feature server: the project's address and token, else
+/// `FARWIRE_FEATURE_SERVER` and `FARWIRE_FEATURE_TOKEN`. `FARWIRE_FEATURE_CA` names
+/// extra certificates to trust for https (a self-signed server's).
+pub fn server_endpoint(config: &RwLock<Config>) -> Endpoint {
+    let env = |name: &str| std::env::var(name).unwrap_or_default().trim().to_string();
+    let (url, token) = {
+        let c = config.read();
+        (c.feature_server.trim().to_string(), c.feature_token.trim().to_string())
+    };
+    let url = if url.is_empty() { env("FARWIRE_FEATURE_SERVER") } else { url };
+    let token = if token.is_empty() { env("FARWIRE_FEATURE_TOKEN") } else { token };
+    let ca = env("FARWIRE_FEATURE_CA");
+    Endpoint { url, token, ca_file: (!ca.is_empty()).then(|| ca.into()) }
 }
 
 /// One poll: asks the server and publishes the result. Returns the status line.
-pub fn poll_once(addr: &str, shared: &Shared, last: &mut Option<FeatureSpec>) -> String {
+pub fn poll_once(ep: &Endpoint, shared: &Shared, last: &mut Option<FeatureSpec>) -> String {
+    let addr = ep.url.as_str();
     if addr.is_empty() {
         if last.take().is_some() {
             shared.feature.store(&FeatureSpec::default());
@@ -141,39 +148,42 @@ pub fn poll_once(addr: &str, shared: &Shared, last: &mut Option<FeatureSpec>) ->
         return "no feature server set: nothing preloaded is active".into();
     }
     // Banner messages: kept as they are while the server can't be reached.
-    if let Ok(list) = feature::fetch_messages(addr, Duration::from_millis(1500)) {
+    if let Ok(list) = feature::fetch_messages(ep, Duration::from_millis(1500)) {
         let mut shown = shared.messages.lock();
         if *shown != list {
             *shown = list;
         }
     }
-    match feature::fetch(addr, Duration::from_millis(1500)) {
+    match feature::fetch(ep, Duration::from_millis(1500)) {
         Ok(spec) => {
             shared.feature.store(&spec);
             *last = Some(spec);
-            format!("{} from {addr}", spec.summary())
+            format!("{} from {addr}{}", spec.summary(), if ep.is_https() { " (secure)" } else { "" })
         }
         // Keep running whatever was swapped in last: it is preloaded, so it works offline.
-        Err(e) => match last {
-            Some(spec) => format!("{addr} unreachable ({e}); keeping {}", spec.summary()),
-            None => format!("{addr} unreachable ({e})"),
-        },
+        Err(e) => {
+            let why = if e.contains(" 401 ") { "refused the token: set the feature token".to_string() } else { format!("unreachable ({e})") };
+            match last {
+                Some(spec) => format!("{addr} {why}; keeping {}", spec.summary()),
+                None => format!("{addr} {why}"),
+            }
+        }
     }
 }
 
 /// Polls the feature server until `stop` is set.
 pub fn run_poller(shared: Arc<Shared>, config: Arc<RwLock<Config>>, stop: Arc<AtomicBool>) {
     let mut last = None;
-    let mut last_addr = String::new();
+    let mut last_ep = Endpoint::default();
     let mut next = Instant::now();
     while !stop.load(Ordering::Relaxed) {
-        let addr = server_address(&config);
-        if addr != last_addr {
-            last_addr = addr.clone();
+        let ep = server_endpoint(&config);
+        if ep != last_ep {
+            last_ep = ep.clone();
             next = Instant::now();
         }
         if Instant::now() >= next {
-            let status = poll_once(&addr, &shared, &mut last);
+            let status = poll_once(&ep, &shared, &mut last);
             *shared.feature_status.lock() = status;
             next = Instant::now() + POLL_INTERVAL;
         }

@@ -12,6 +12,10 @@
   window, like a news ticker, and change them while the plugin is open
   (`farwire-feature-server say`, `POST /messages`, or `--messages FILE`). A CI/CD step can
   announce deploys there.
+- The feature server speaks HTTPS (`--cert`/`--key`, or `--self-signed` for a dev box)
+  and requires a write token for every change; it can also require a read token. The
+  plugin has a "Feature token" box and accepts `https://` addresses; `push` and `say`
+  take `--token` and `--ca`, or `FARWIRE_FEATURE_TOKEN` and `FARWIRE_FEATURE_CA`.
 
 ## 0.1.1
 

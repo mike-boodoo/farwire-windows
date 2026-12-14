@@ -28,6 +28,7 @@ struct Ui {
     seen_relay: String,
     seen_name: String,
     feature_server: String,
+    feature_token: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
@@ -60,6 +61,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         seen_relay: String::new(),
         seen_name: String::new(),
         feature_server: String::new(),
+        feature_token: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -80,6 +82,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             ui.seen_name = c.display_name.clone();
             ui.channel_name = c.channel_name.clone();
             ui.feature_server = c.feature_server.clone();
+            ui.feature_token = c.feature_token.clone();
         },
         |ctx, setter, ui| {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -136,11 +139,20 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
         ui.end_row();
         ui.label("Feature server");
         if ui
-            .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 (optional)").desired_width(200.0))
+            .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 or https://host (optional)").desired_width(200.0))
             .on_hover_text("A farwire feature server picks which preloaded effect (e.g. reverb) runs on this track, and can swap it at any time")
             .changed()
         {
             params.config.write().feature_server = st.feature_server.trim().to_string();
+        }
+        ui.end_row();
+        ui.label("Feature token");
+        if ui
+            .add(egui::TextEdit::singleline(&mut st.feature_token).password(true).hint_text("only if the server needs one").desired_width(200.0))
+            .on_hover_text("The token the feature server's owner gave you, if it requires one to read")
+            .changed()
+        {
+            params.config.write().feature_token = st.feature_token.trim().to_string();
         }
         ui.end_row();
     });
