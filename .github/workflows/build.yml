@@ -20,7 +20,7 @@ jobs:
             os: ubuntu-24.04
             bundle: bundle
           - name: macos-universal
-            os: macos-14
+            os: macos-15
             bundle: bundle-universal
           - name: windows-x86_64
             os: windows-2022
