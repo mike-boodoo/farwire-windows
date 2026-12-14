@@ -1,0 +1,18 @@
+[package]
+name = "farwire-devhost"
+version = "0.1.1"
+edition = "2021"
+description = "Virtual DAWs for developing farwire: each one runs farwire instances on a virtual audio driver and mixer, served to a browser window"
+publish = false
+
+[[bin]]
+name = "farwire-dev"
+path = "src/main.rs"
+
+[dependencies]
+farwire = { path = "../core" }
+farwire-plugin = { path = "../plugin" }
+parking_lot = "0.12"
+serde_json = "1"
+tiny_http = "0.12"
+hound = "3"
