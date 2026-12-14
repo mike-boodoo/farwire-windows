@@ -1,5 +1,7 @@
 # Installing farwire
 
+For macOS, see [farwire-macos](https://github.com/mike-boodoo/farwire-macos).
+
 ## Windows: one double-click
 
 1. Unzip the download somewhere with space, such as your Documents folder.
@@ -21,21 +23,13 @@ it. The relay server and command-line tool end up in the `dist` folder.
 
 ## Already-built plug-ins
 
-Each download contains `farwire.vst3`, `farwire.clap` and `farwire-relay`.
+Each download contains `farwire.vst3`, `farwire.clap`, `farwire-relay`,
+`farwire-session` and `farwire-feature-server`.
 Use VST3 or CLAP, whichever your DAW supports (installing both is fine).
 
-## macOS
-
-Copy the plugins into your user plug-in folders:
-
-    ~/Library/Audio/Plug-Ins/VST3/farwire.vst3
-    ~/Library/Audio/Plug-Ins/CLAP/farwire.clap
-
-The build is signed ad hoc, not notarized, so macOS quarantines it after a
-download. Clear that once:
-
-    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/VST3/farwire.vst3
-    xattr -dr com.apple.quarantine ~/Library/Audio/Plug-Ins/CLAP/farwire.clap
+The Windows download also contains **Install farwire.cmd**. Double-click it: it finds the
+plug-ins next to it and installs them without building (no C++ Build Tools or Rust needed).
+Or copy them by hand:
 
 ## Windows
 

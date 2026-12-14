@@ -6,8 +6,9 @@ effects on it without touching the original. Every take and effect is signed
 by the person who made it.
 
 This repo builds a VST3 and CLAP plugin for Windows and Linux, plus the relay
-server it connects through. macOS builds are moving to a separate repository;
-the code still builds on a Mac (see Building).
+server it connects through. macOS builds live in
+[farwire-macos](https://github.com/mike-boodoo/farwire-macos), which runs the same
+session code, so Mac, Windows and Linux producers can share a session.
 
 ## Layout
 
@@ -31,6 +32,8 @@ the code still builds on a Mac (see Building).
 | `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
+| `install-windows.ps1` | Builds (if needed) and installs the plugin; `-UserOnly`, `-Uninstall`. |
+| `Install farwire.cmd`, `Uninstall farwire.cmd` | Double-click wrappers for Explorer. |
 | `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
 | `vendor/nih_plug/` | nih-plug itself (ISC licence) with two fixes to CLAP state loading; see its `FARWIRE_PATCHES.md`. |
 | `.github/workflows/build.yml` | CI: tests, builds and packages for Windows and Linux; builds, signs and publishes the reverb module. |
@@ -38,18 +41,24 @@ the code still builds on a Mac (see Building).
 
 ## Building
 
-Install Rust (https://rustup.rs), then from the repo root:
+On Windows, double-click **Install farwire.cmd** (or run `install-windows.ps1`). It
+installs Microsoft's C++ Build Tools and Rust if they're missing, builds, and installs.
+See [INSTALL.md](INSTALL.md).
+
+By hand, install Rust (https://rustup.rs), then from the repo root:
 
 | OS | Command | Output |
 |---|---|---|
-| macOS (Intel + Apple Silicon) | `rustup target add x86_64-apple-darwin aarch64-apple-darwin` then `cargo xtask bundle-universal farwire-plugin --release` | `target/bundled/farwire.vst3`, `farwire.clap` |
-| Windows | `cargo xtask bundle farwire-plugin --release` | same |
+| Windows | `cargo xtask bundle farwire-plugin --release` | `target/bundled/farwire.vst3`, `farwire.clap` |
 | Linux | install `libx11-xcb-dev libxcursor-dev libgl1-mesa-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxkbcommon-dev`, then `cargo xtask bundle farwire-plugin --release` | same |
 
-The relay is `cargo build --release -p farwire --bin relay`.
+The relay is `cargo build --release -p farwire --bin relay`. For macOS, use
+[farwire-macos](https://github.com/mike-boodoo/farwire-macos).
 
 Or push this repo to GitHub: the workflow builds Windows and Linux and
-uploads a zip for each. Pushing a tag like `v0.1.0` also attaches the zips to
+uploads a zip for each. Each zip holds the plugin, `farwire-relay`,
+`farwire-session` and `farwire-feature-server`; the Windows zip also holds the
+installer, which installs the plugin without building. Pushing a tag like `v0.1.0` also attaches the zips to
 a GitHub release.
 
 Installation and first-session steps are in [INSTALL.md](INSTALL.md).
@@ -140,7 +149,7 @@ message per line). Up to 20 messages of up to 200 characters each.
 
 CI announces every build this way: the `announce` job in
 `.github/workflows/build.yml` runs after the Windows, Linux and module builds pass on `main` (and on
-release tags) and posts "farwire build N deployed (sha)" plus the commit's subject
+release tags) and posts "farwire for Windows build N deployed (sha)" plus the commit's subject
 to the banner. To turn it on, add in the repository's Settings → Secrets and
 variables → Actions:
 
@@ -149,6 +158,10 @@ variables → Actions:
 - optional variable `FARWIRE_DEPLOY_FEATURE`: also swap the effect on each deploy, e.g. `feature=reverb mix=0.3`
 - optional variable `FARWIRE_FEATURE_CA`: the server's certificate (PEM text), if it is self-signed
 - optional secret `FARWIRE_MODULE_SIGNING_KEY`: also sign and publish the reverb module (next section)
+
+If this repo and farwire-macos announce to the same feature server, give only one
+of them `FARWIRE_MODULE_SIGNING_KEY`. Module versions are each repo's run number, and
+plugins never go back to a lower version, so two repos publishing would fight.
 
 Without `FARWIRE_FEATURE_SERVER` the job is skipped.
 
