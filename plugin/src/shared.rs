@@ -6,6 +6,7 @@
 
 use arc_swap::ArcSwap;
 use farwire::crdt::{Actor, FxKind, OpId};
+use farwire::midi::MidiEvent;
 use nih_plug::prelude::Enum;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -25,6 +26,25 @@ pub enum Mode {
     #[id = "receive"]
     #[name = "Receive"]
     Receive,
+    /// Stream the MIDI coming into this plugin (a keyboard, a MIDI track) into your own
+    /// shared MIDI channel while Record is on.
+    #[id = "send-midi"]
+    #[name = "Send MIDI"]
+    SendMidi,
+    /// Play someone's shared MIDI channel out of this plugin's MIDI output, to drive an
+    /// instrument in this DAW: live while they play, in time with the transport after.
+    #[id = "receive-midi"]
+    #[name = "Receive MIDI"]
+    ReceiveMidi,
+}
+
+impl Mode {
+    pub fn is_midi(self) -> bool {
+        matches!(self, Mode::SendMidi | Mode::ReceiveMidi)
+    }
+    pub fn is_send(self) -> bool {
+        matches!(self, Mode::Send | Mode::SendMidi)
+    }
 }
 
 /// Saved with the DAW project.
@@ -49,6 +69,12 @@ pub struct Config {
     pub own_channel: Option<(String, OpId)>,
     /// The channel this instance plays in Receive mode, and the room it lives in.
     pub receive_channel: Option<(String, OpId)>,
+    /// The MIDI channel this instance records into in Send MIDI mode, and its room.
+    #[serde(default)]
+    pub own_midi_channel: Option<(String, OpId)>,
+    /// The MIDI channel this instance plays in Receive MIDI mode, and its room.
+    #[serde(default)]
+    pub receive_midi_channel: Option<(String, OpId)>,
     /// A farwire feature server (`host:port`, `http://host:port` or `https://host`) that picks which
     /// preloaded effect runs on this track. Empty: none.
     #[serde(default)]
@@ -66,14 +92,108 @@ impl Config {
     pub fn receive_in_room(&self) -> Option<OpId> {
         self.receive_channel.as_ref().filter(|(room, _)| *room == self.room).map(|(_, id)| *id)
     }
+    pub fn own_midi_in_room(&self) -> Option<OpId> {
+        self.own_midi_channel.as_ref().filter(|(room, _)| *room == self.room).map(|(_, id)| *id)
+    }
+    pub fn receive_midi_in_room(&self) -> Option<OpId> {
+        self.receive_midi_channel.as_ref().filter(|(room, _)| *room == self.room).map(|(_, id)| *id)
+    }
+    /// The channel a mode records into or plays.
+    pub fn channel_for(&self, mode: Mode) -> Option<OpId> {
+        match mode {
+            Mode::Send => self.own_in_room(),
+            Mode::Receive => self.receive_in_room(),
+            Mode::SendMidi => self.own_midi_in_room(),
+            Mode::ReceiveMidi => self.receive_midi_in_room(),
+        }
+    }
+    /// Picks the channel a mode records into or plays, in the current room.
+    pub fn set_channel_for(&mut self, mode: Mode, channel: Option<OpId>) {
+        let value = channel.map(|id| (self.room.clone(), id));
+        match mode {
+            Mode::Send => self.own_channel = value,
+            Mode::Receive => self.receive_channel = value,
+            Mode::SendMidi => self.own_midi_channel = value,
+            Mode::ReceiveMidi => self.receive_midi_channel = value,
+        }
+    }
+    /// Forgets every channel choice (a different session).
+    pub fn clear_channels(&mut self) {
+        self.own_channel = None;
+        self.receive_channel = None;
+        self.own_midi_channel = None;
+        self.receive_midi_channel = None;
+    }
+}
+
+/// A MIDI message in a block, `time` samples from the block's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MidiMsg {
+    pub time: u32,
+    pub data: [u8; 3],
+}
+
+/// A fixed-capacity list of MIDI messages for one block. Allocated once; pushing
+/// past the capacity drops the message instead of allocating on the audio thread.
+pub struct MidiBuf {
+    msgs: Vec<MidiMsg>,
+}
+
+impl MidiBuf {
+    pub fn with_capacity(cap: usize) -> Self {
+        Self { msgs: Vec::with_capacity(cap.max(1)) }
+    }
+    /// False if the buffer was full and the message was dropped.
+    pub fn push(&mut self, time: u32, data: [u8; 3]) -> bool {
+        if self.msgs.len() == self.msgs.capacity() {
+            return false;
+        }
+        self.msgs.push(MidiMsg { time, data });
+        true
+    }
+    pub fn clear(&mut self) {
+        self.msgs.clear();
+    }
+    pub fn len(&self) -> usize {
+        self.msgs.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+    pub fn as_slice(&self) -> &[MidiMsg] {
+        &self.msgs
+    }
+    /// Orders by time, keeping the order of messages at the same time (a note off
+    /// before a note on of the same note must stay that way). Never allocates.
+    pub fn sort(&mut self) {
+        for i in 1..self.msgs.len() {
+            let mut j = i;
+            while j > 0 && self.msgs[j - 1].time > self.msgs[j].time {
+                self.msgs.swap(j - 1, j);
+                j -= 1;
+            }
+        }
+    }
 }
 
 /// Audio thread -> network thread.
 pub enum ToNet {
-    /// Recording started at this host timeline position.
-    Start { pos: u64, rate: u32 },
+    /// Recording started at this host timeline position. `midi`: into the MIDI channel.
+    Start { pos: u64, rate: u32, midi: bool },
     Audio { len: u16, data: [f32; CHUNK] },
-    Stop,
+    /// A MIDI message played `at` samples after the take started.
+    Midi { at: u64, data: [u8; 3] },
+    /// Recording stopped after `len` samples.
+    Stop { len: u64 },
+}
+
+/// Network thread -> audio thread, for Receive MIDI's live stream.
+#[derive(Clone, Copy, Debug)]
+pub enum LiveMidi {
+    /// A message `at` host samples after the live take started.
+    Event { at: u64, data: [u8; 3] },
+    /// The live take changed or ended: release held notes and start timing afresh.
+    Reset,
 }
 
 /// A finished take, rendered with the shared effects at the host's sample rate.
@@ -84,10 +204,20 @@ pub struct Clip {
     pub samples: Arc<[f32]>,
 }
 
+/// A finished MIDI take, with event positions converted to host samples from `start`.
+pub struct MidiClip {
+    pub take: OpId,
+    /// Host timeline position, in host samples.
+    pub start: i64,
+    pub events: Arc<[MidiEvent]>,
+}
+
 /// What Receive mode plays when the DAW's transport runs. Newer takes win where they overlap.
+/// Receive MIDI plays every MIDI clip.
 #[derive(Default)]
 pub struct Timeline {
     pub clips: Vec<Clip>,
+    pub midi: Vec<MidiClip>,
 }
 
 /// Editor -> network thread.
@@ -120,6 +250,8 @@ pub struct ChannelView {
     pub mine: bool,
     pub takes: usize,
     pub live: bool,
+    /// Carries MIDI instead of audio.
+    pub midi: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -181,6 +313,9 @@ pub struct Snapshot {
     pub takes: Vec<TakeView>,
     /// Waveform of the newest take on the focus channel.
     pub peaks: Vec<f32>,
+    /// MIDI channels: the newest take's notes as (start, end, note), start and end
+    /// as fractions of the take's length, for a small piano roll.
+    pub notes: Vec<(f32, f32, u8)>,
     pub record_status: String,
 }
 
@@ -189,6 +324,10 @@ pub struct Shared {
     pub timeline: ArcSwap<Timeline>,
     /// Receive mode: the selected channel has a take being recorded right now.
     pub live_active: AtomicBool,
+    /// Receive MIDI mode: the selected MIDI channel has a take being played right now.
+    pub live_midi_active: AtomicBool,
+    /// MIDI messages that could not be passed on (a full ring or output buffer).
+    pub midi_dropped: AtomicU64,
     pub recording: AtomicBool,
     /// Audio chunks the audio thread could not hand to the network thread.
     pub dropped: AtomicU64,

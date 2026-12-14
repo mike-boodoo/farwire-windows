@@ -285,41 +285,56 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
 
     // ---- mode ----
     let mode = params.mode.value();
-    ui.horizontal(|ui| {
-        ui.label("Mode");
-        for (m, label) in [(Mode::Send, "Send: record into my channel"), (Mode::Receive, "Receive: play a shared channel")] {
-            if ui.selectable_label(mode == m, label).clicked() && mode != m {
-                setter.begin_set_parameter(&params.mode);
-                setter.set_parameter(&params.mode, m);
-                setter.end_set_parameter(&params.mode);
+    let rows: [(&str, [(Mode, &str); 2]); 2] = [
+        ("Audio", [(Mode::Send, "Send: record into my channel"), (Mode::Receive, "Receive: play a shared channel")]),
+        ("MIDI", [(Mode::SendMidi, "Send: play into my MIDI channel"), (Mode::ReceiveMidi, "Receive: play a shared MIDI channel")]),
+    ];
+    for (kind, modes) in rows {
+        ui.horizontal(|ui| {
+            ui.add_sized([40.0, 18.0], egui::Label::new(kind));
+            for (m, label) in modes {
+                if ui.selectable_label(mode == m, label).clicked() && mode != m {
+                    setter.begin_set_parameter(&params.mode);
+                    setter.set_parameter(&params.mode, m);
+                    setter.end_set_parameter(&params.mode);
+                }
             }
-        }
-    });
+        });
+    }
     ui.add_space(4.0);
 
-    match mode {
-        Mode::Send => draw_send(ui, setter, st, &snap),
-        Mode::Receive => draw_receive(ui, setter, st, &snap),
+    if mode.is_send() {
+        draw_send(ui, setter, st, &snap, mode);
+    } else {
+        draw_receive(ui, setter, st, &snap, mode);
     }
 
-    ui.add_space(4.0);
-    ui.horizontal(|ui| {
-        ui.label("Monitor level");
-        ui.add(widgets::ParamSlider::for_param(&params.monitor_gain, setter));
-    });
+    if !mode.is_midi() {
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label("Monitor level");
+            ui.add(widgets::ParamSlider::for_param(&params.monitor_gain, setter));
+        });
+    }
     ui.separator();
 
     // ---- focus channel: takes, waveform, shared effects ----
     let Some(focus) = snap.focus.clone() else {
         ui.label(RichText::new(match mode {
             Mode::Send => "Your channel appears here once you record or connect.",
+            Mode::SendMidi => "Your MIDI channel appears here once you arm Record.",
             Mode::Receive => "Pick a channel to play.",
+            Mode::ReceiveMidi => "Pick a MIDI channel to play.",
         })
         .weak());
         return;
     };
     ui.label(RichText::new(format!("{} — owned by {}", focus.name, focus.owner)).strong());
-    waveform(ui, &snap.peaks, focus.live);
+    if focus.midi {
+        piano_roll(ui, &snap.notes, focus.live);
+    } else {
+        waveform(ui, &snap.peaks, focus.live);
+    }
     if snap.takes.is_empty() {
         ui.label(RichText::new("No takes yet").weak());
     }
@@ -337,6 +352,10 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
         });
     }
     ui.separator();
+    if focus.midi {
+        // The shared effects are audio effects; a MIDI channel has none.
+        return;
+    }
 
     ui.label(RichText::new("Shared effects (everyone hears these)").strong());
     let mut print_db = match st.print_gain {
@@ -388,7 +407,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
     st.local.retain(|_, (_, at)| at.elapsed() < Duration::from_secs(2));
 }
 
-fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate::shared::Snapshot) {
+fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate::shared::Snapshot, mode: Mode) {
+    let midi = mode == Mode::SendMidi;
     let params = &st.params;
     ui.horizontal(|ui| {
         ui.label("Channel name");
@@ -409,10 +429,14 @@ fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate:
             setter.set_parameter(&params.record, !armed);
             setter.end_set_parameter(&params.record);
         }
-        if recording {
+        if recording && midi {
+            ui.label(RichText::new("playing live to the session, and recording").color(RED));
+        } else if recording {
             ui.label(RichText::new("recording, others hear it live").color(RED));
-        } else if armed {
+        } else if armed && !midi {
             ui.label("starts when the DAW plays");
+        } else if midi {
+            ui.label(RichText::new("arm to play live; the DAW doesn't need to be playing").weak());
         }
     });
     if !snap.record_status.is_empty() {
@@ -422,13 +446,22 @@ fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate:
     if dropped > 0 {
         ui.label(RichText::new(format!("{dropped} audio blocks dropped (network thread fell behind)")).color(AMBER));
     }
+    midi_dropped(ui, st);
 }
 
-fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate::shared::Snapshot) {
+fn midi_dropped(ui: &mut egui::Ui, st: &Ui) {
+    let dropped = st.shared.midi_dropped.load(Ordering::Relaxed);
+    if dropped > 0 {
+        ui.label(RichText::new(format!("{dropped} MIDI messages dropped (too many at once)")).color(AMBER));
+    }
+}
+
+fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate::shared::Snapshot, mode: Mode) {
     let params = st.params.clone();
-    let selected = params.config.read().receive_in_room();
-    let current = snap
-        .channels
+    let midi = mode == Mode::ReceiveMidi;
+    let selected = params.config.read().channel_for(mode);
+    let choices: Vec<&crate::shared::ChannelView> = snap.channels.iter().filter(|c| c.midi == midi).collect();
+    let current = choices
         .iter()
         .find(|c| Some(c.id) == selected)
         .map(|c| channel_label(c))
@@ -436,13 +469,12 @@ fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &cra
     ui.horizontal(|ui| {
         ui.label("Channel");
         egui::ComboBox::from_id_salt("receive-channel").width(260.0).selected_text(current).show_ui(ui, |ui| {
-            if snap.channels.is_empty() {
-                ui.label("No channels in this room yet");
+            if choices.is_empty() {
+                ui.label(if midi { "No MIDI channels in this room yet" } else { "No channels in this room yet" });
             }
-            for c in &snap.channels {
+            for c in &choices {
                 if ui.selectable_label(Some(c.id) == selected, channel_label(c)).clicked() {
-                    let mut cfg = params.config.write();
-                    cfg.receive_channel = Some((cfg.room.clone(), c.id));
+                    params.config.write().set_channel_for(mode, Some(c.id));
                 }
             }
         });
@@ -452,19 +484,24 @@ fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &cra
         ui.add(widgets::ParamSlider::for_param(&params.jitter_ms, setter));
     });
     let thru = params.input_thru.value();
-    if ui.checkbox(&mut thru.clone(), "Keep this track's own input too").clicked() {
+    let thru_label = if midi { "Pass this track's own MIDI through too" } else { "Keep this track's own input too" };
+    if ui.checkbox(&mut thru.clone(), thru_label).clicked() {
         setter.begin_set_parameter(&params.input_thru);
         setter.set_parameter(&params.input_thru, !thru);
         setter.end_set_parameter(&params.input_thru);
     }
-    let live = st.shared.live_active.load(Ordering::Relaxed);
+    let live = if midi { &st.shared.live_midi_active } else { &st.shared.live_active }.load(Ordering::Relaxed);
     if live {
         ui.horizontal(|ui| {
             status_dot(ui, RED);
-            ui.label(RichText::new("Hearing the take live").color(RED));
+            ui.label(RichText::new(if midi { "Playing their notes live" } else { "Hearing the take live" }).color(RED));
         });
     } else {
         ui.label(RichText::new("Finished takes play in time with the DAW transport").weak());
+    }
+    if midi {
+        ui.label(RichText::new("Route this plugin's MIDI output to an instrument track").weak());
+        midi_dropped(ui, st);
     }
     let underruns = st.shared.underruns.load(Ordering::Relaxed);
     if underruns > 0 {
@@ -525,6 +562,27 @@ fn fx_name(kind: FxKind) -> &'static str {
         FxKind::LowPass => "Low-pass",
         FxKind::HighPass => "High-pass",
         FxKind::Gain => "Gain",
+    }
+}
+
+/// The newest MIDI take's notes, low to high.
+fn piano_roll(ui: &mut egui::Ui, notes: &[(f32, f32, u8)], live: bool) {
+    let size = egui::vec2(ui.available_width().max(100.0), 56.0);
+    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, Color32::from_gray(28));
+    if notes.is_empty() {
+        return;
+    }
+    let lo = notes.iter().map(|n| n.2).min().unwrap_or(60).saturating_sub(2);
+    let hi = notes.iter().map(|n| n.2).max().unwrap_or(72).saturating_add(2).max(lo + 12);
+    let row = rect.height() / (hi - lo + 1) as f32;
+    let color = if live { RED } else { Color32::from_rgb(110, 170, 255) };
+    for (start, end, note) in notes {
+        let x0 = rect.left() + start.clamp(0.0, 1.0) * rect.width();
+        let x1 = (rect.left() + end.clamp(0.0, 1.0) * rect.width()).max(x0 + 2.0);
+        let y = rect.bottom() - (note - lo + 1) as f32 * row;
+        painter.rect_filled(egui::Rect::from_min_max(egui::pos2(x0, y), egui::pos2(x1, y + row.max(2.0))), 1.0, color);
     }
 }
 

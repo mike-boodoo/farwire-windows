@@ -72,6 +72,10 @@ pub enum Body {
     SetMonitor { channel: OpId, gain_db: f32, mute: bool },
     /// The shared "print" mix level. Anyone.
     SetPrintGain { channel: OpId, gain_db: f32 },
+    /// Like `CreateChannel`, for a channel that carries MIDI instead of audio. Its takes
+    /// use `StartTake` and `EndTake` the same way; `EndTake`'s hash is of the event list.
+    /// Added after the others, so peers that predate it ignore MIDI channels.
+    CreateMidiChannel { name: String },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -171,6 +175,8 @@ pub struct Fx {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Channel {
     pub owner: Actor,
+    /// Carries MIDI instead of audio.
+    pub midi: bool,
     pub name: Lww<String>,
     pub takes: BTreeMap<OpId, Take>,
     pub fx: BTreeMap<OpId, Fx>,
@@ -382,11 +388,12 @@ impl Session {
             }
             return Outcome::Applied;
         }
-        if let Body::CreateChannel { name } = &op.body {
+        if let Body::CreateChannel { name } | Body::CreateMidiChannel { name } = &op.body {
             self.channels.insert(
                 at,
                 Channel {
                     owner: who,
+                    midi: matches!(op.body, Body::CreateMidiChannel { .. }),
                     name: Lww::new(name.clone(), at),
                     takes: BTreeMap::new(),
                     fx: BTreeMap::new(),
@@ -412,6 +419,7 @@ impl Session {
         };
         match &op.body {
             Body::CreateChannel { .. }
+            | Body::CreateMidiChannel { .. }
             | Body::SetProfile { .. }
             | Body::CreateRoom { .. }
             | Body::Join { .. }

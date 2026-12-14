@@ -6,12 +6,16 @@
 //! POST /api/daws/:d                        {name?, master_db?, bpm?, transport?: play|stop|rewind, locate?: seconds}
 //! DELETE /api/daws/:d
 //! GET  /api/daws/:d/listen?from=N          master-bus audio (16-bit stereo), header x-next
-//! POST /api/daws/:d/tracks                 {name?, source?, plugin?: send|receive}
-//! POST /api/daws/:d/tracks/:t              {name?, gain_db?, pan?, mute?, solo?, source?, add_plugin?: send|receive}
+//! POST /api/daws/:d/tracks                 {name?, source?, plugin?: MODE, instrument?: bool}
+//! POST /api/daws/:d/tracks/:t              {name?, gain_db?, pan?, mute?, solo?, source?, add_plugin?: MODE,
+//!                                           instrument?: bool, keys?: [[status, data1, data2], ...]}
 //! DELETE /api/daws/:d/tracks/:t
 //! POST /api/daws/:d/plugins/:p             parameters, settings and session commands; see `plugin_post`
 //! DELETE /api/daws/:d/plugins/:p
 //! POST /api/session                        {host?: daw id, name?}: one session with every DAW in it
+//!
+//! MODE is send, receive, send-midi or receive-midi. `keys` is MIDI played on the
+//! track's keyboard; it goes through the track's inserts like any MIDI input.
 
 use crate::daw::{Daw, Plugin, Source};
 use farwire::crdt::{Actor, FxKind, OpId};
@@ -81,17 +85,22 @@ impl App {
         true
     }
 
-    /// A DAW set up the usual way: the first gets a track that sends a tone, the rest
-    /// a track that receives.
+    /// A DAW set up the usual way: the first gets a track that sends a tone and a
+    /// keyboard track that sends MIDI; the rest a track that receives the audio and an
+    /// instrument track that the first DAW's keyboard plays.
     pub fn add_starter_daw(&self) -> Arc<Daw> {
         let first = self.daws.lock().is_empty();
         let daw = self.add_daw(None, None, None, None);
         if first {
             let t = daw.add_track("Guitar", Source::Tone { freq: 220.0, level_db: -12.0 });
             let _ = daw.add_plugin(t, Mode::Send);
+            let k = daw.add_track_with("Keys", Source::Silence, true);
+            let _ = daw.add_plugin(k, Mode::SendMidi);
         } else {
             let t = daw.add_track("Remote", Source::Silence);
             let _ = daw.add_plugin(t, Mode::Receive);
+            let k = daw.add_track_with("Remote keys", Source::Silence, true);
+            let _ = daw.add_plugin(k, Mode::ReceiveMidi);
         }
         daw
     }
@@ -129,7 +138,7 @@ impl App {
                     Some(s) if !s.is_null() => parse_source(s, daw.rate)?,
                     _ => Source::Silence,
                 };
-                let t = daw.add_track(body["name"].as_str().unwrap_or(""), source);
+                let t = daw.add_track_with(body["name"].as_str().unwrap_or(""), source, body["instrument"].as_bool().unwrap_or(false));
                 let plugin = match body["plugin"].as_str() {
                     Some(m) => Some(daw.add_plugin(t, parse_mode(m)?).map_err(bad)?),
                     None => None,
@@ -216,7 +225,7 @@ impl App {
         let (host_shared, host_config) = {
             let m = host_daw.mixer.lock();
             let all: Vec<&Plugin> = m.tracks.iter().flat_map(|t| t.plugins.iter()).collect();
-            let p = all.iter().find(|p| p.params.mode() == Mode::Send).or(all.first()).ok_or("the host DAW has no farwire instance")?;
+            let p = all.iter().find(|p| p.params.mode().is_send()).or(all.first()).ok_or("the host DAW has no farwire instance")?;
             (p.shared.clone(), p.config.clone())
         };
         let in_session = host_shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.invite_link.is_some());
@@ -246,24 +255,24 @@ impl App {
         Ok(())
     }
 
-    /// Runs a few times a second: a Receive instance that nobody pointed at a channel
-    /// plays the first one in its session that someone else owns, as a producer would
-    /// pick it by hand.
+    /// Runs a few times a second: a Receive (or Receive MIDI) instance that nobody
+    /// pointed at a channel plays the first one of its kind in its session that someone
+    /// else owns, as a producer would pick it by hand.
     pub fn follow_channels(&self) {
         let daws = self.daws.lock().clone();
         for d in daws {
             let m = d.mixer.lock();
             for p in m.tracks.iter().flat_map(|t| t.plugins.iter()) {
-                if p.params.mode() != Mode::Receive || !p.params.auto_receive.load(Ordering::Relaxed) {
+                let mode = p.params.mode();
+                if mode.is_send() || !p.params.auto_receive.load(Ordering::Relaxed) {
                     continue;
                 }
-                if p.config.read().receive_in_room().is_some() {
+                if p.config.read().channel_for(mode).is_some() {
                     continue;
                 }
-                let pick = p.shared.snapshot.lock().channels.iter().find(|c| !c.mine).map(|c| c.id);
+                let pick = p.shared.snapshot.lock().channels.iter().find(|c| !c.mine && c.midi == mode.is_midi()).map(|c| c.id);
                 if let Some(ch) = pick {
-                    let mut c = p.config.write();
-                    c.receive_channel = Some((c.room.clone(), ch));
+                    p.config.write().set_channel_for(mode, Some(ch));
                 }
             }
         }
@@ -296,6 +305,21 @@ fn track_post(daw: &Daw, t: u32, body: &Value) -> Reply {
         }
         if let Some(v) = body["solo"].as_bool() {
             tr.solo = v;
+        }
+        if let Some(v) = body["instrument"].as_bool() {
+            tr.instrument = v;
+        }
+        if let Some(keys) = body["keys"].as_array() {
+            for k in keys.iter().take(256) {
+                let b = |i: usize| k[i].as_u64().unwrap_or(0).min(255) as u8;
+                let data = farwire::midi::normalized([b(0), b(1), b(2)]);
+                if !farwire::midi::is_voice(&data) {
+                    return Err(bad("keys: only note, controller, program, pressure and pitch bend messages"));
+                }
+                if tr.keys.len() < 1024 {
+                    tr.keys.push(data);
+                }
+            }
         }
     }
     if let Some(mode) = body["add_plugin"].as_str() {
@@ -343,13 +367,15 @@ fn plugin_post(daw: &Daw, p: u32, body: &Value) -> Reply {
         if let Some(v) = body["feature_token"].as_str() {
             c.feature_token = v.trim().to_string();
         }
+        // The channel the current mode plays: an audio one, or a MIDI one in Receive MIDI.
         if let Some(v) = body.get("receive_channel") {
+            let mode = if params.mode() == Mode::ReceiveMidi { Mode::ReceiveMidi } else { Mode::Receive };
             if v.is_null() {
-                c.receive_channel = None;
+                c.set_channel_for(mode, None);
                 params.auto_receive.store(true, Ordering::Relaxed);
             } else {
                 let id = parse_op(v.as_str().unwrap_or(""))?;
-                c.receive_channel = Some((c.room.clone(), id));
+                c.set_channel_for(mode, Some(id));
                 params.auto_receive.store(false, Ordering::Relaxed);
             }
         }
@@ -401,7 +427,18 @@ fn parse_mode(s: &str) -> Result<Mode, (u16, String)> {
     match s {
         "send" => Ok(Mode::Send),
         "receive" => Ok(Mode::Receive),
+        "send-midi" => Ok(Mode::SendMidi),
+        "receive-midi" => Ok(Mode::ReceiveMidi),
         _ => Err(bad(format!("mode {s}?"))),
+    }
+}
+
+fn mode_str(m: Mode) -> &'static str {
+    match m {
+        Mode::Send => "send",
+        Mode::Receive => "receive",
+        Mode::SendMidi => "send-midi",
+        Mode::ReceiveMidi => "receive-midi",
     }
 }
 
@@ -451,6 +488,7 @@ fn daw_json(d: &Daw) -> Value {
             json!({
                 "id": t.id, "name": t.name, "source": source, "gain_db": t.gain_db, "pan": t.pan,
                 "mute": t.mute, "solo": t.solo, "peak": t.peak,
+                "instrument": t.instrument, "sounding": t.sounding(),
                 "plugins": t.plugins.iter().map(plugin_json).collect::<Vec<_>>(),
             })
         })
@@ -472,7 +510,7 @@ fn plugin_json(p: &Plugin) -> Value {
     let pr = &p.params;
     json!({
         "id": p.id,
-        "mode": if pr.mode() == Mode::Receive { "receive" } else { "send" },
+        "mode": mode_str(pr.mode()),
         "record": pr.record.load(Ordering::Relaxed),
         "monitor_db": pr.monitor_db.get(),
         "jitter_ms": pr.jitter_ms.load(Ordering::Relaxed),
@@ -483,9 +521,11 @@ fn plugin_json(p: &Plugin) -> Value {
             "relay": c.relay, "display_name": c.display_name, "channel_name": c.channel_name,
             "room": c.room, "room_name": c.room_name, "feature_server": c.feature_server,
             "has_feature_token": !c.feature_token.is_empty(),
-            "receive_channel": c.receive_in_room().map(|id| op_str(&id)),
+            // What the current mode plays (Receive or Receive MIDI); null in the send modes.
+            "receive_channel": (!pr.mode().is_send()).then(|| c.channel_for(pr.mode())).flatten().map(|id| op_str(&id)),
         },
-        "live_active": p.shared.live_active.load(Ordering::Relaxed),
+        "live_active": p.shared.live_active.load(Ordering::Relaxed) || p.shared.live_midi_active.load(Ordering::Relaxed),
+        "midi_dropped": p.shared.midi_dropped.load(Ordering::Relaxed),
         "recording": p.shared.recording.load(Ordering::Relaxed),
         "dropped": p.shared.dropped.load(Ordering::Relaxed),
         "underruns": p.shared.underruns.load(Ordering::Relaxed),
@@ -496,7 +536,7 @@ fn plugin_json(p: &Plugin) -> Value {
 }
 
 fn snapshot_json(s: &Snapshot) -> Value {
-    let channel = |c: &farwire_plugin::shared::ChannelView| json!({"id": op_str(&c.id), "name": c.name, "owner": c.owner, "mine": c.mine, "takes": c.takes, "live": c.live});
+    let channel = |c: &farwire_plugin::shared::ChannelView| json!({"id": op_str(&c.id), "name": c.name, "owner": c.owner, "mine": c.mine, "takes": c.takes, "live": c.live, "midi": c.midi});
     let fx_kind = |k: FxKind| match k {
         FxKind::Gain => "gain",
         FxKind::LowPass => "lowpass",
@@ -520,6 +560,7 @@ fn snapshot_json(s: &Snapshot) -> Value {
         "print_gain_db": s.print_gain_db,
         "takes": s.takes.iter().map(|t| json!({"author": t.author, "start_secs": t.start_secs, "len_secs": t.len_secs, "lossless": t.lossless, "live": t.live})).collect::<Vec<_>>(),
         "peaks": peaks,
+        "notes": s.notes,
         "record_status": s.record_status,
     })
 }
@@ -595,6 +636,64 @@ mod tests {
             assert_eq!(p.shared.underruns.load(Ordering::Relaxed), 0);
             assert_eq!(p.shared.snapshot.lock().takes[0].author, "Ana");
         });
+        app.remove_daw(ana.id);
+        app.remove_daw(ben.id);
+    }
+
+    fn keys_track<T>(d: &Daw, f: impl FnOnce(&crate::daw::Track) -> T) -> T {
+        let m = d.mixer.lock();
+        f(m.tracks.iter().find(|t| t.instrument).expect("starter DAWs have a keys track"))
+    }
+
+    /// Ana's keyboard plays the instrument in Ben's DAW: live while she plays, then from
+    /// the finished take when Ben runs his transport.
+    #[test]
+    fn a_keyboard_in_one_daw_plays_the_instrument_in_another() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || farwire::net::run_relay(listener, None));
+
+        let app = App::new(relay, 48_000, 256);
+        let ana = app.add_starter_daw();
+        let ben = app.add_starter_daw();
+        let (ana_d, ana_keys) = (ana.id.to_string(), keys_track(&ana, |t| t.id).to_string());
+        let ben_keys_plugin = keys_track(&ben, |t| t.plugins[0].id);
+        app.session_for_all(None, "test").unwrap();
+
+        // Arming Ana's Send MIDI makes her MIDI channel; Ben's Receive MIDI picks it up.
+        let ana_plugin = keys_track(&ana, |t| t.plugins[0].id).to_string();
+        wait("Ben's instrument follows Ana's keys", 15, || {
+            let _ = app.route("POST", &["daws", &ana_d, "plugins", &ana_plugin], &json!({"record": true}));
+            app.follow_channels();
+            keys_track(&ben, |t| t.plugins[0].config.read().receive_midi_in_room().is_some())
+        });
+        wait("Ana's take is live at Ben's", 10, || keys_track(&ben, |t| t.plugins[0].shared.live_midi_active.load(Ordering::Relaxed)));
+
+        // Ana plays A4 on the on-screen keyboard; Ben's instrument sounds it.
+        app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0x90, 69, 110]]})).unwrap();
+        wait("Ben's instrument plays A4", 10, || keys_track(&ben, |t| t.sounding() == vec![69] && t.peak[0] > 0.02));
+        keys_track(&ana, |t| assert_eq!(t.sounding(), vec![69], "Ana hears her own instrument too"));
+        assert!(app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0xF8, 0, 0]]})).is_err(), "clock isn't a key");
+        app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0x80, 69, 0]]})).unwrap();
+        wait("Ben's A4 is let go", 10, || keys_track(&ben, |t| t.sounding().is_empty()));
+
+        // Ana stops; the take is published. Ben's transport plays it back.
+        app.route("POST", &["daws", &ana_d, "plugins", &ana_plugin], &json!({"record": false})).unwrap();
+        wait("Ben has the finished take", 15, || {
+            keys_track(&ben, |t| {
+                let s = t.plugins[0].shared.snapshot.lock();
+                !s.takes.is_empty() && s.takes.iter().all(|tk| tk.lossless && !tk.live) && !s.notes.is_empty()
+            })
+        });
+        let start = keys_track(&ben, |t| t.plugins[0].shared.snapshot.lock().takes[0].start_secs);
+        ben.pos.store((start * 48_000.0) as i64, Ordering::Relaxed);
+        ben.playing.store(true, Ordering::Relaxed);
+        wait("Ben's transport plays Ana's A4 from the take", 10, || keys_track(&ben, |t| t.sounding() == vec![69]));
+        let state = app.state();
+        let ben_json = state["daws"].as_array().unwrap().iter().find(|d| d["id"] == ben.id).unwrap().clone();
+        let plugin = ben_json["tracks"].as_array().unwrap().iter().flat_map(|t| t["plugins"].as_array().unwrap().clone()).find(|p| p["id"] == ben_keys_plugin).unwrap();
+        assert_eq!(plugin["mode"], "receive-midi");
+        assert!(plugin["config"]["receive_channel"].is_string());
         app.remove_daw(ana.id);
         app.remove_daw(ben.id);
     }

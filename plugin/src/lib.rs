@@ -4,6 +4,9 @@
 //! channel; others hear it live and can add effects to it. Put it on a track
 //! in Receive mode to play someone's shared channel: live while they record,
 //! then in time with your DAW's transport once the take is done.
+//!
+//! Send MIDI and Receive MIDI do the same for MIDI: what you play into the plugin
+//! comes out of the plugin on someone else's track, to play their instrument.
 
 pub mod editor;
 pub mod engine;
@@ -15,11 +18,12 @@ pub mod identity;
 pub mod rt;
 pub mod shared;
 
+use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
 use rt::BlockInfo;
-use shared::{Config, Mode, Shared};
+use shared::{Config, MidiBuf, MidiMsg, Mode, Shared};
 use std::sync::Arc;
 
 pub struct Farwire {
@@ -28,6 +32,8 @@ pub struct Farwire {
     /// The audio-thread state and the threads behind it; see `host.rs`.
     running: Option<host::Running>,
     gains: Vec<f32>,
+    midi_in: Vec<MidiMsg>,
+    midi_out: MidiBuf,
 }
 
 #[derive(Params)]
@@ -85,7 +91,14 @@ impl Default for FarwireParams {
 
 impl Default for Farwire {
     fn default() -> Self {
-        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), running: None, gains: Vec::new() }
+        Self {
+            params: Arc::new(FarwireParams::default()),
+            shared: Shared::new(),
+            running: None,
+            gains: Vec::new(),
+            midi_in: Vec::with_capacity(rt::MIDI_OUT_CAPACITY),
+            midi_out: host::new_midi_out(),
+        }
     }
 }
 
@@ -149,6 +162,9 @@ impl Plugin for Farwire {
         },
     ];
 
+    // Controllers (sustain, mod wheel) and pitch bend travel too, not only notes.
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -202,7 +218,22 @@ impl Plugin for Farwire {
             jitter_samples: (self.params.jitter_ms.value() as f32 * rate / 1000.0) as usize,
             input_thru: self.params.input_thru.value(),
         };
-        running.process(buffer.as_slice(), &info, &self.gains[..n]);
+        self.midi_in.clear();
+        while let Some(event) = context.next_event() {
+            let time = event.timing().min(n as u32 - 1);
+            if let Some(MidiResult::Basic(data)) = event.as_midi() {
+                if self.midi_in.len() < self.midi_in.capacity() {
+                    self.midi_in.push(MidiMsg { time, data });
+                }
+            }
+        }
+        self.midi_out.clear();
+        running.process(buffer.as_slice(), &info, &self.gains[..n], &self.midi_in, &mut self.midi_out);
+        for m in self.midi_out.as_slice() {
+            if let Ok(event) = NoteEvent::from_midi(m.time.min(n as u32 - 1), &m.data) {
+                context.send_event(event);
+            }
+        }
         ProcessStatus::Normal
     }
 }

@@ -11,6 +11,7 @@
 
 mod api;
 mod daw;
+mod synth;
 
 use api::App;
 use serde_json::{json, Value};

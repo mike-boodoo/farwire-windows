@@ -5,11 +5,16 @@
 //! its own sample rate and block size, a transport, and a mixer: tracks with a
 //! source, a chain of farwire instances, fader, pan, mute, solo and meters, summed
 //! to a master bus that the browser can listen to.
+//!
+//! MIDI flows the way it does in a DAW: a track's MIDI input (the browser's
+//! keyboard) goes through its farwire inserts in order, and whatever comes out the
+//! end plays the track's instrument, if it has one.
 
 use farwire::crdt::Identity;
-use farwire_plugin::host::Running;
+use crate::synth::Synth;
+use farwire_plugin::host::{new_midi_out, Running};
 use farwire_plugin::rt::BlockInfo;
-use farwire_plugin::shared::{Config, Mode, Shared};
+use farwire_plugin::shared::{Config, MidiBuf, Mode, Shared};
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};
@@ -123,14 +128,21 @@ impl PluginParams {
         p
     }
     pub fn mode(&self) -> Mode {
-        if self.mode.load(Ordering::Relaxed) == 1 {
-            Mode::Receive
-        } else {
-            Mode::Send
+        match self.mode.load(Ordering::Relaxed) {
+            1 => Mode::Receive,
+            2 => Mode::SendMidi,
+            3 => Mode::ReceiveMidi,
+            _ => Mode::Send,
         }
     }
     pub fn set_mode(&self, m: Mode) {
-        self.mode.store(if m == Mode::Receive { 1 } else { 0 }, Ordering::Relaxed)
+        let v = match m {
+            Mode::Send => 0,
+            Mode::Receive => 1,
+            Mode::SendMidi => 2,
+            Mode::ReceiveMidi => 3,
+        };
+        self.mode.store(v, Ordering::Relaxed)
     }
 }
 
@@ -156,10 +168,29 @@ pub struct Track {
     /// Peak per side, falling back over about a second.
     pub peak: [f32; 2],
     pub plugins: Vec<Plugin>,
+    /// MIDI from the browser's keyboard, played at the start of the next block.
+    pub keys: Vec<[u8; 3]>,
+    /// A built-in synth after the inserts plays the MIDI that comes out of them.
+    pub instrument: bool,
+    synth: Synth,
+    /// The MIDI between one insert and the next.
+    midi_a: MidiBuf,
+    midi_b: MidiBuf,
     phase: f64,
     rng: u32,
     l: Vec<f32>,
     r: Vec<f32>,
+}
+
+impl Track {
+    /// Notes the instrument is playing.
+    pub fn sounding(&self) -> Vec<u8> {
+        if self.instrument {
+            self.synth.sounding()
+        } else {
+            Vec::new()
+        }
+    }
 }
 
 pub struct Mixer {
@@ -239,6 +270,11 @@ impl Daw {
     }
 
     pub fn add_track(&self, name: &str, source: Source) -> u32 {
+        self.add_track_with(name, source, false)
+    }
+
+    /// A track, optionally with the built-in instrument after its inserts.
+    pub fn add_track_with(&self, name: &str, source: Source, instrument: bool) -> u32 {
         let id = self.next_id();
         let name = if name.trim().is_empty() { format!("Track {id}") } else { name.trim().to_string() };
         let track = Track {
@@ -251,6 +287,11 @@ impl Daw {
             solo: false,
             peak: [0.0; 2],
             plugins: Vec::new(),
+            keys: Vec::new(),
+            instrument,
+            synth: Synth::default(),
+            midi_a: new_midi_out(),
+            midi_b: new_midi_out(),
             phase: 0.0,
             rng: 0x9E37_79B9 ^ id,
             l: vec![0.0; self.block],
@@ -325,9 +366,13 @@ impl Daw {
         let any_solo = m.tracks.iter().any(|t| t.solo);
         for t in m.tracks.iter_mut() {
             t.fill(n, rate, playing, pos, bpm);
+            t.midi_a.clear();
+            for data in t.keys.drain(..) {
+                t.midi_a.push(0, data);
+            }
             for p in t.plugins.iter_mut() {
                 if p.params.bypass.load(Ordering::Relaxed) {
-                    continue;
+                    continue; // a bypassed insert passes MIDI through too
                 }
                 let info = BlockInfo {
                     mode: p.params.mode(),
@@ -339,7 +384,12 @@ impl Daw {
                 };
                 let g = db_to_gain(p.params.monitor_db.get());
                 p.gains[..n].fill(g);
-                p.running.process(&mut [&mut t.l[..n], &mut t.r[..n]], &info, &p.gains[..n]);
+                t.midi_b.clear();
+                p.running.process(&mut [&mut t.l[..n], &mut t.r[..n]], &info, &p.gains[..n], t.midi_a.as_slice(), &mut t.midi_b);
+                std::mem::swap(&mut t.midi_a, &mut t.midi_b);
+            }
+            if t.instrument {
+                t.synth.render(&mut t.l[..n], &mut t.r[..n], t.midi_a.as_slice(), rate);
             }
             let g = db_to_gain(t.gain_db);
             let (gl, gr) = (g * (1.0 - t.pan).min(1.0), g * (1.0 + t.pan).min(1.0));

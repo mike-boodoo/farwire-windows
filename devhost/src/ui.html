@@ -8,6 +8,7 @@
 :root {
   --bg: #15171b; --panel: #1d2026; --strip: #23272e; --line: #31363f; --text: #d9dce1; --dim: #8b919b;
   --accent: #4fb3a9; --rec: #e0524a; --warn: #d9a441; --ok: #5cb85c; --send: #5d8fd6; --recv: #b77fd6;
+  --msend: #d6a35d; --mrecv: #6fcf8f;
 }
 * { box-sizing: border-box; }
 body { margin: 0; background: var(--bg); color: var(--text); font: 13px/1.35 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -43,6 +44,8 @@ code { background: #121418; padding: 1px 5px; border-radius: 3px; word-break: br
 .srcp input { flex: 1; }
 .ins { display: block; width: 100%; text-align: left; border-left: 3px solid var(--send); }
 .ins.receive { border-left-color: var(--recv); }
+.ins.send-midi { border-left-color: var(--msend); }
+.ins.receive-midi { border-left-color: var(--mrecv); }
 .ins.open { outline: 1px solid var(--accent); }
 .ins .r { color: var(--rec); }
 .fadebox { display: flex; gap: 6px; justify-content: center; height: 150px; padding: 4px 0; }
@@ -74,6 +77,13 @@ button.s.on { background: #d6c84f; border-color: #d6c84f; }
 .wave { width: 100%; height: 40px; background: #0f1114; border-radius: 3px; }
 .badge { font-size: 11px; padding: 0 5px; border-radius: 3px; background: #2c313a; color: var(--dim); }
 .badge.send { color: var(--send); } .badge.receive { color: var(--recv); }
+.badge.send-midi { color: var(--msend); } .badge.receive-midi { color: var(--mrecv); }
+.kb { border-top: 1px solid var(--line); padding: 8px 10px; display: flex; flex-direction: column; gap: 6px; }
+.piano { position: relative; height: 92px; user-select: none; touch-action: none; }
+.piano .wk, .piano .bk { position: absolute; top: 0; border-radius: 0 0 4px 4px; cursor: pointer; }
+.piano .wk { width: 25px; height: 92px; background: #e9eaec; border: 1px solid #9aa0a8; }
+.piano .bk { width: 16px; height: 56px; background: #1b1d21; border: 1px solid #000; z-index: 1; }
+.piano .wk.lit { background: var(--mrecv); } .piano .bk.lit { background: #3c9a5d; }
 .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: #3a1f1f; border: 1px solid var(--rec); padding: 6px 12px; border-radius: 6px; display: none; z-index: 3; }
 .empty { padding: 40px; text-align: center; color: var(--dim); }
 </style>
@@ -95,7 +105,7 @@ button.s.on { background: #d6c84f; border-color: #d6c84f; }
 <script>
 "use strict";
 let S = null;                 // the last /api/state
-const ui = { open: {} };      // daw id -> open plugin id
+const ui = { open: {}, kb: {} }; // daw id -> open plugin id; daw id -> keyboard state
 const listeners = {};         // daw id -> { next, at, stop }
 let actx = null;
 
@@ -182,6 +192,8 @@ function dawCard(d) {
       <button data-act="add-track" data-v="">+ Track</button>
       <button data-act="add-track" data-v="send">+ Track with farwire Send</button>
       <button data-act="add-track" data-v="receive">+ Track with farwire Receive</button>
+      <button data-act="add-track" data-v="send-midi" title="A keyboard track: what you play goes to everyone in the session">+ Keys track (Send MIDI)</button>
+      <button data-act="add-track" data-v="receive-midi" title="An instrument that someone else's keyboard plays">+ Instrument (Receive MIDI)</button>
     </div>
     <div class="strip master" data-key="master">
       <b>Master</b>
@@ -190,9 +202,50 @@ function dawCard(d) {
       <div class="db">${db(d.master_db)} dB</div>
     </div>
   </div>
+  ${keyboard(d)}
   ${open ? panel(d, open.t, open.p) : ""}
 </section>`;
 }
+
+// ------------------------------------------------------------ the on-screen keyboard
+// Plays MIDI into one track of the DAW, through its farwire inserts, like a
+// controller plugged into that DAW. Lit keys are what the track's instrument plays.
+const KEYMAP = "awsedftgyhujkolp;";
+const modeName = m => ({ "send": "Send", "receive": "Receive", "send-midi": "Send MIDI", "receive-midi": "Receive MIDI" }[m] || m);
+const isMidi = m => m.endsWith("midi");
+function kbState(d) {
+  let k = ui.kb[d.id];
+  if (!k) {
+    const t = d.tracks.find(t => t.plugins.some(p => p.mode === "send-midi")) || d.tracks.find(t => t.instrument) || d.tracks[0];
+    k = ui.kb[d.id] = { track: t ? t.id : null, oct: 4, down: new Set(), pedal: false };
+  }
+  if (!d.tracks.some(t => t.id === k.track)) k.track = d.tracks[0]?.id ?? null;
+  return k;
+}
+function keyboard(d) {
+  if (!d.tracks.length) return "";
+  const k = kbState(d);
+  const t = d.tracks.find(x => x.id === k.track);
+  const lit = new Set([...(t?.sounding || []), ...k.down]);
+  const lo = 12 * (k.oct + 1);
+  let white = "", black = "", wi = 0;
+  for (let n = lo; n <= lo + 24; n++) {
+    if ([1, 3, 6, 8, 10].includes(n % 12)) black += `<div class="bk${lit.has(n) ? " lit" : ""}" data-note="${n}" style="left:${wi * 26 - 8}px"></div>`;
+    else { white += `<div class="wk${lit.has(n) ? " lit" : ""}" data-note="${n}" style="left:${wi * 26}px"></div>`; wi++; }
+  }
+  const hint = t && !t.instrument && !t.plugins.some(p => p.mode === "send-midi") ? '<span class="err">this track has no instrument and no Send MIDI insert, so nothing will sound</span>' : "";
+  return `<div class="kb" data-key="kb" data-track="${k.track}">
+    <div class="row"><span class="dim">Keyboard into</span>
+      <select data-set="kb-track">${d.tracks.map(x => `<option value="${x.id}"${sel(x.id, k.track)}>${esc(x.name)}</option>`).join("")}</select>
+      <button data-act="kb-oct" data-v="-1">Octave −</button><span>C${k.oct}</span><button data-act="kb-oct" data-v="1">Octave +</button>
+      <button data-act="kb-pedal" class="${on(k.pedal)}" title="Sustain pedal">Sustain</button>
+      <span class="dim">or type ${KEYMAP.slice(0, 13).toUpperCase().split("").join(" ")} · Z/X octave</span> ${hint}</div>
+    <div class="piano" style="width:${wi * 26}px">${white}${black}</div></div>`;
+}
+let kbFocus = null; // the DAW the computer keyboard plays
+const keysTo = (d, msgs) => { const k = ui.kb[d]; if (k && k.track != null) swallow(api("POST", `/daws/${d}/tracks/${k.track}`, { keys: msgs })); };
+function noteOn(d, n) { const k = ui.kb[d]; if (!k || k.down.has(n) || n < 0 || n > 127) return; k.down.add(n); keysTo(d, [[0x90, n, 100]]); render(); }
+function noteOff(d, n) { const k = ui.kb[d]; if (!k || !k.down.has(n)) return; k.down.delete(n); keysTo(d, [[0x80, n, 0]]); render(); }
 
 function strip(d, t) {
   const s = t.source;
@@ -206,8 +259,9 @@ function strip(d, t) {
     <select data-set="source" title="What feeds this track">${kinds.map(k => `<option${sel(k, s.kind)}>${k}</option>`).join("")}</select>
     ${params}
     ${t.plugins.map(p => `<button class="ins ${p.mode}${p.id === ui.open[d.id] ? " open" : ""}" data-act="open-plugin" data-plugin="${p.id}" title="Open this farwire instance">
-      farwire · ${p.mode}${p.bypass ? " (off)" : ""} ${p.record ? '<span class="r">●</span>' : ""}<span class="dot ${p.snapshot.connected ? "ok" : ""}" style="float:right;margin-top:5px"></span></button>`).join("")}
-    <select data-act-select="add-plugin" title="Insert another farwire instance"><option value="" selected>+ insert farwire…</option><option value="send">Send</option><option value="receive">Receive</option></select>
+      farwire · ${modeName(p.mode)}${p.bypass ? " (off)" : ""} ${p.record ? '<span class="r">●</span>' : ""}<span class="dot ${p.snapshot.connected ? "ok" : ""}" style="float:right;margin-top:5px"></span></button>`).join("")}
+    <select data-act-select="add-plugin" title="Insert another farwire instance"><option value="" selected>+ insert farwire…</option><option value="send">Send</option><option value="receive">Receive</option><option value="send-midi">Send MIDI</option><option value="receive-midi">Receive MIDI</option></select>
+    <button data-act="instrument" class="${on(t.instrument)}" title="A built-in synth after the inserts plays the MIDI that comes out of them">Instrument${t.instrument && t.sounding.length ? ` · ${t.sounding.length}` : ""}</button>
     <div class="fadebox">${meter(t.peak)}
     <input type="range" class="fader" min="-60" max="12" step="0.1" data-set="gain" value="${t.gain_db}"></div>
     <div class="db">${db(t.gain_db)} dB</div>
@@ -218,7 +272,8 @@ function strip(d, t) {
 
 function panel(d, t, p) {
   const sn = p.snapshot, r = sn.room, c = p.config;
-  const recv = p.mode === "receive";
+  const recv = p.mode.startsWith("receive");
+  const midi = isMidi(p.mode);
   const members = r ? r.members.map(m => `<div><span class="grow">${esc(m.name)}${m.is_me ? " (you)" : ""} <span class="dim">· ${esc(m.via)}</span></span>${r.is_host && !m.is_me ? `<button data-act="cmd" data-do="remove_member" data-actor="${m.actor}">Remove</button>` : ""}</div>`).join("") : "";
   const knocks = r ? r.knocks.map(k => `<div><span class="grow">${esc(k.name)} is knocking</span><button data-act="cmd" data-do="admit" data-actor="${k.actor}">Let in</button><button data-act="cmd" data-do="deny" data-actor="${k.actor}">Deny</button></div>`).join("") : "";
   const session = r && r.is_member
@@ -234,41 +289,48 @@ function panel(d, t, p) {
        <div class="row"><input data-free data-enter="join" class="in-join" placeholder="invite link or code"><button data-act="join">Join</button></div>`;
   const channel = recv
     ? `<div class="row"><span class="dim">Plays</span><select data-set="receive_channel" style="flex:1">
-         <option value=""${sel(c.receive_channel, null)}>${p.auto_receive ? "(first channel someone else owns)" : "(none)"}</option>
-         ${sn.channels.map(ch => `<option value="${ch.id}"${sel(ch.id, c.receive_channel)}>${esc(ch.name)} · ${esc(ch.owner)}${ch.live ? " · live" : ""}</option>`).join("")}</select></div>
-       <div class="row dim">${p.live_active ? '<span class="dot live"></span> live now' : "not live"}</div>`
+         <option value=""${sel(c.receive_channel, null)}>${p.auto_receive ? `(first ${midi ? "MIDI " : ""}channel someone else owns)` : "(none)"}</option>
+         ${sn.channels.filter(ch => !!ch.midi === midi).map(ch => `<option value="${ch.id}"${sel(ch.id, c.receive_channel)}>${esc(ch.name)} · ${esc(ch.owner)}${ch.live ? " · live" : ""}</option>`).join("")}</select></div>
+       <div class="row dim">${p.live_active ? `<span class="dot live"></span> ${midi ? "their notes are playing live" : "live now"}` : "not live"}</div>
+       ${midi ? '<div class="dim">This instance\'s MIDI out plays the track\'s instrument.</div>' : ""}`
     : `<div class="row"><span class="dim">Records into</span><b>${esc(sn.focus ? sn.focus.name : c.channel_name)}</b></div>
        <div class="row"><input data-free data-enter="rename" class="in-rename" placeholder="rename your channel"><button data-act="rename">Rename</button><button data-act="cmd" data-do="new_own_channel">New channel</button></div>`;
   const fx = sn.fx.map(f => `<div><span class="grow">${esc(f.kind)} <span class="dim">by ${esc(f.author)}</span></span>
       ${f.params.map(([k, v]) => `<label class="dim">${esc(k)} <input type="number" step="${k === "db" ? 0.5 : 10}" data-set="fx-param" data-fx="${f.id}" data-param="${esc(k)}" value="${+v.toFixed(2)}"></label>`).join("")}
       ${f.can_remove ? `<button data-act="cmd" data-do="remove_fx" data-fx="${f.id}">✕</button>` : ""}</div>`).join("");
   const peaks = sn.peaks.length ? `<svg class="wave" viewBox="0 0 ${sn.peaks.length} 2" preserveAspectRatio="none"><path fill="#4fb3a9" d="M0 1 ${sn.peaks.map((v, i) => `L${i} ${1 - Math.min(1, v)}`).join(" ")} ${sn.peaks.map((v, i) => `L${sn.peaks.length - 1 - i} ${1 + Math.min(1, sn.peaks[sn.peaks.length - 1 - i])}`).join(" ")} Z"/></svg>` : "";
+  const roll = sn.notes.length ? (() => {
+    const lo = Math.min(...sn.notes.map(n => n[2])) - 1, hi = Math.max(...sn.notes.map(n => n[2])) + 1;
+    return `<svg class="wave" viewBox="0 0 1000 ${hi - lo + 1}" preserveAspectRatio="none">${sn.notes.map(([a, b, n]) => `<rect x="${(a * 1000).toFixed(1)}" y="${hi - n}" width="${Math.max(3, (b - a) * 1000).toFixed(1)}" height="0.85" fill="#6fcf8f"/>`).join("")}</svg>`;
+  })() : "";
   const takes = sn.takes.map(tk => `<div><span class="grow">${esc(tk.author)} <span class="dim">at ${tk.start_secs.toFixed(2)} s, ${tk.len_secs.toFixed(2)} s</span></span>${tk.live ? '<span class="dot live"></span>' : tk.lossless ? '<span class="badge">lossless</span>' : '<span class="badge">preview</span>'}</div>`).join("");
   return `<div class="panel" data-key="p${p.id}" data-plugin="${p.id}" data-track="${t.id}">
-  <div class="ph"><b>farwire</b><span class="badge ${p.mode}">${p.mode}</span><span>on <b>${esc(t.name)}</b> in ${esc(d.name)}</span>
+  <div class="ph"><b>farwire</b><span class="badge ${p.mode}">${modeName(p.mode)}</span><span>on <b>${esc(t.name)}</b> in ${esc(d.name)}</span>
     <span class="dot ${sn.connected ? "ok" : ""}"></span><span class="dim">${esc(sn.status)}</span><span class="grow"></span>
     <button data-act="remove-plugin">Remove instance</button><button data-act="close-panel">Close</button></div>
   <div class="cols">
     <div class="box"><h3>Parameters</h3>
-      <div class="row"><button data-act="mode" data-v="send" class="${on(!recv)}">Send</button><button data-act="mode" data-v="receive" class="${on(recv)}">Receive</button>
-        <button class="rec${on(p.record)}" data-act="record" title="Records while on and the transport plays">● Record</button></div>
-      <div class="row"><span class="dim">Monitor</span><input type="range" min="-60" max="12" step="0.5" data-set="monitor" value="${p.monitor_db}" style="flex:1"><span>${db(p.monitor_db)} dB</span></div>
+      <div class="row"><span class="dim">Audio</span>${["send", "receive"].map(m => `<button data-act="mode" data-v="${m}" class="${on(p.mode === m)}">${modeName(m)}</button>`).join("")}
+        <span class="dim">MIDI</span>${["send-midi", "receive-midi"].map(m => `<button data-act="mode" data-v="${m}" class="${on(p.mode === m)}">${modeName(m)}</button>`).join("")}</div>
+      <div class="row"><button class="rec${on(p.record)}" data-act="record" title="${midi ? "Plays live to the session and records while on, transport or not" : "Records while on and the transport plays"}">● Record</button>
+        ${p.mode === "send-midi" ? '<span class="dim">arm, then play the keyboard below</span>' : ""}</div>
+      ${midi ? "" : `<div class="row"><span class="dim">Monitor</span><input type="range" min="-60" max="12" step="0.5" data-set="monitor" value="${p.monitor_db}" style="flex:1"><span>${db(p.monitor_db)} dB</span></div>`}
       <div class="row"><span class="dim">Jitter buffer</span><input type="number" min="10" max="1000" data-set="jitter" value="${p.jitter_ms}"> ms</div>
-      <div class="row"><label><input type="checkbox" data-set="thru"${chk(p.input_thru)}> Input thru</label><label><input type="checkbox" data-set="bypass"${chk(p.bypass)}> Bypass</label></div>
+      <div class="row"><label><input type="checkbox" data-set="thru"${chk(p.input_thru)}> ${midi ? "MIDI thru" : "Input thru"}</label><label><input type="checkbox" data-set="bypass"${chk(p.bypass)}> Bypass</label></div>
       <h3>Settings</h3>
       <div class="kv"><span class="dim">Relay</span><input data-set="relay" value="${esc(c.relay)}">
         <span class="dim">Your name</span><input data-set="display_name" value="${esc(c.display_name)}">
         <span class="dim">Feature server</span><input data-set="feature_server" value="${esc(c.feature_server)}" placeholder="optional"></div>
       ${p.feature_status ? `<div class="dim">Feature: ${esc(p.feature_status)}</div>` : ""}
       ${p.messages.length ? `<div class="list">${p.messages.map(m => `<div>📣 ${esc(m)}</div>`).join("")}</div>` : ""}
-      <div class="dim">${p.recording ? '<span class="dot live"></span> recording · ' : ""}dropped ${p.dropped} · underruns ${p.underruns}</div>
+      <div class="dim">${p.recording ? '<span class="dot live"></span> recording · ' : ""}dropped ${p.dropped} · underruns ${p.underruns}${midi ? ` · MIDI dropped ${p.midi_dropped}` : ""}</div>
     </div>
     <div class="box"><h3>Session</h3>${session}</div>
-    <div class="box"><h3>Channel</h3>${channel}
-      <h3>Effects on it</h3><div class="list">${fx || '<div class="dim">none</div>'}</div>
+    <div class="box"><h3>${midi ? "MIDI channel" : "Channel"}</h3>${channel}
+      ${midi ? "" : `<h3>Effects on it</h3><div class="list">${fx || '<div class="dim">none</div>'}</div>
       <div class="row"><button data-act="cmd" data-do="add_fx" data-kind="lowpass">+ Low-pass</button><button data-act="cmd" data-do="add_fx" data-kind="highpass">+ High-pass</button><button data-act="cmd" data-do="add_fx" data-kind="gain">+ Gain</button></div>
-      <div class="row"><span class="dim">Print gain</span><input type="number" step="0.5" data-set="print-gain" value="${sn.print_gain_db}"> dB</div>
-      <h3>Takes</h3>${peaks}<div class="list">${takes || '<div class="dim">none yet</div>'}</div>
+      <div class="row"><span class="dim">Print gain</span><input type="number" step="0.5" data-set="print-gain" value="${sn.print_gain_db}"> dB</div>`}
+      <h3>Takes</h3>${midi ? roll : peaks}<div class="list">${takes || '<div class="dim">none yet</div>'}</div>
       ${sn.record_status ? `<div class="dim">${esc(sn.record_status)}</div>` : ""}
     </div>
   </div>
@@ -297,8 +359,17 @@ const acts = {
   "stop": (el, i) => daw(i, { transport: "stop" }),
   "rewind": (el, i) => daw(i, { transport: "rewind" }),
   "locate": (el, i) => el.value !== "" && daw(i, { locate: +el.value }),
-  "add-track": (el, i) => api("POST", `/daws/${i.d}/tracks`, el.dataset.v ? { plugin: el.dataset.v, source: el.dataset.v === "send" ? { kind: "tone", freq: 220, level_db: -12 } : null } : {})
-    .then(r => { if (r.plugin) ui.open[i.d] = r.plugin; }),
+  "add-track": (el, i) => {
+    const v = el.dataset.v;
+    const body = v ? { plugin: v, instrument: isMidi(v), name: { "send-midi": "Keys", "receive-midi": "Instrument" }[v], source: v === "send" ? { kind: "tone", freq: 220, level_db: -12 } : null } : {};
+    return api("POST", `/daws/${i.d}/tracks`, body).then(r => {
+      if (r.plugin) ui.open[i.d] = r.plugin;
+      if (v === "send-midi" && ui.kb[i.d]) ui.kb[i.d].track = r.id; // play the new keys track
+    });
+  },
+  "instrument": (el, i) => track(i, { instrument: !trackOf(i).instrument }),
+  "kb-oct": (el, i) => { const k = ui.kb[i.d]; k.oct = Math.max(-1, Math.min(8, k.oct + +el.dataset.v)); render(); },
+  "kb-pedal": (el, i) => { const k = ui.kb[i.d]; k.pedal = !k.pedal; keysTo(i.d, [[0xB0, 64, k.pedal ? 127 : 0]]); render(); },
   "remove-track": (el, i) => api("DELETE", `/daws/${i.d}/tracks/${i.t}`),
   "mute": (el, i) => track(i, { mute: !trackOf(i).mute }),
   "solo": (el, i) => track(i, { solo: !trackOf(i).solo }),
@@ -339,6 +410,13 @@ const sets = {
   "receive_channel": (el, i) => plug(i, { receive_channel: el.value || null }),
   "fx-param": (el, i) => plug(i, { cmd: { do: "set_fx_param", fx: el.dataset.fx, param: el.dataset.param, value: +el.value } }),
   "print-gain": (el, i) => plug(i, { cmd: { do: "set_print_gain", db: +el.value } }),
+  "kb-track": (el, i) => {
+    const k = ui.kb[i.d];
+    // Let go of everything on the old track first, so nothing is left sounding.
+    for (const n of k.down) keysTo(i.d, [[0x80, n, 0]]);
+    if (k.pedal) keysTo(i.d, [[0xB0, 64, 0]]);
+    k.down.clear(); k.pedal = false; k.track = +el.value; render();
+  },
 };
 const live = new Set(["master", "gain", "pan", "monitor"]); // sliders: send while dragging
 
@@ -362,6 +440,49 @@ document.addEventListener("input", e => {
   const now = performance.now();
   if (now - throttle > 40) { throttle = now; swallow(sets[el.dataset.set](el, ids(el))); }
 });
+// Mouse and touch on the on-screen keys.
+let held = null; // [daw, note] under the pointer
+document.addEventListener("pointerdown", e => {
+  const key = e.target.closest("[data-note]");
+  const kb = e.target.closest(".kb");
+  if (kb) kbFocus = ids(kb).d;
+  if (!key) return;
+  e.preventDefault();
+  held = [ids(key).d, +key.dataset.note];
+  noteOn(...held);
+});
+document.addEventListener("pointerover", e => {
+  const key = e.target.closest("[data-note]");
+  if (!held || !key || +key.dataset.note === held[1]) return;
+  noteOff(...held);
+  held = [ids(key).d, +key.dataset.note];
+  noteOn(...held);
+});
+const letGo = () => { if (held) { noteOff(...held); held = null; } };
+document.addEventListener("pointerup", letGo);
+document.addEventListener("pointercancel", letGo);
+
+// The computer keyboard plays the DAW whose keyboard was last touched (or the first).
+const typing = el => el && (el.tagName === "INPUT" || el.tagName === "SELECT" || el.tagName === "TEXTAREA");
+const kbDaw = () => (kbFocus != null && ui.kb[kbFocus]) ? kbFocus : (S && S.daws.length ? S.daws[0].id : null);
+document.addEventListener("keydown", e => {
+  if (typing(e.target) || e.ctrlKey || e.metaKey || e.altKey) return;
+  const d = kbDaw(); if (d == null || !ui.kb[d]) return;
+  const k = ui.kb[d], key = e.key.toLowerCase();
+  if (key === "z" || key === "x") { if (!e.repeat) { k.oct = Math.max(-1, Math.min(8, k.oct + (key === "z" ? -1 : 1))); render(); } return; }
+  const i = KEYMAP.indexOf(key);
+  if (i < 0) return;
+  e.preventDefault();
+  if (!e.repeat) noteOn(d, 12 * (k.oct + 1) + i);
+});
+document.addEventListener("keyup", e => {
+  const d = kbDaw(); if (d == null || !ui.kb[d]) return;
+  const i = KEYMAP.indexOf(e.key.toLowerCase());
+  if (i >= 0) noteOff(d, 12 * (ui.kb[d].oct + 1) + i);
+});
+// Leaving the window with keys down would leave them sounding.
+window.addEventListener("blur", () => { for (const d in ui.kb) for (const n of [...ui.kb[d].down]) noteOff(+d, n); });
+
 document.addEventListener("keydown", e => {
   const el = e.target;
   if (e.key !== "Enter") return;

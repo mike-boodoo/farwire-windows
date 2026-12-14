@@ -1,12 +1,15 @@
 //! The network thread. Owns the replica (`Peer`) and the relay connection,
-//! turns recorded audio from the audio thread into a take, feeds live audio
-//! and finished takes back to the audio thread, and keeps the editor's
-//! snapshot current.
+//! turns recorded audio and MIDI from the audio thread into a take, feeds live
+//! audio, live MIDI and finished takes back to the audio thread, and keeps the
+//! editor's snapshot current.
 
-use crate::shared::{ChannelView, Clip, Cmd, Config, FxView, MemberView, Mode, RoomView, Shared, Snapshot, TakeView, Timeline, ToNet};
+use crate::shared::{
+    ChannelView, Clip, Cmd, Config, FxView, LiveMidi, MemberView, MidiClip, Mode, RoomView, Shared, Snapshot, TakeView, Timeline, ToNet,
+};
 use arc_swap::ArcSwap;
 use farwire::audio::{self, FxState, Resampler};
 use farwire::crdt::{short_id, FxKind, Identity, OpId, ResolvedFx, Via};
+use farwire::midi::{HeldNotes, MidiEvent};
 use farwire::net::Client;
 use farwire::peer::{Peer, RoomStatus};
 use farwire::room::{self, Invite, JoinTarget};
@@ -25,6 +28,21 @@ const PEAK_POINTS: usize = 240;
 pub struct EngineIo {
     pub from_rt: rtrb::Consumer<ToNet>,
     pub live: rtrb::Producer<f32>,
+    pub live_midi: rtrb::Producer<LiveMidi>,
+}
+
+struct CachedMidiClip {
+    lossless: bool,
+    len: usize,
+    clip: Arc<[MidiEvent]>,
+    start: i64,
+}
+
+struct LiveMidiFeed {
+    take: OpId,
+    /// Events of the take already handed to the audio thread.
+    forwarded: usize,
+    rate: u32,
 }
 
 struct CachedClip {
@@ -64,16 +82,24 @@ pub struct Engine {
     next_code_try: Instant,
 
     rec_take: Option<OpId>,
+    /// The audio thread is recording but the take couldn't start yet (still joining the
+    /// session): (where it started, rate, MIDI, audio samples let go since). Retried each tick.
+    rec_waiting: Option<(u64, u32, bool, u64)>,
     rec_rate: u32,
     pending_audio: Vec<f32>,
+    pending_midi: Vec<MidiEvent>,
     record_status: String,
 
-    timeline_key: Option<(u64, u64, Option<OpId>)>,
+    timeline_key: Option<(u64, u64, Option<OpId>, Option<OpId>)>,
     clip_cache: HashMap<OpId, CachedClip>,
     graveyard: Vec<(Instant, Arc<Timeline>)>,
     live: Option<LiveFeed>,
     live_tmp: Vec<f32>,
     live_out: Vec<f32>,
+    midi_clip_cache: HashMap<OpId, CachedMidiClip>,
+    live_midi: Option<LiveMidiFeed>,
+    /// The audio thread must be told to release held notes before anything else.
+    midi_reset_pending: bool,
 
     /// Headless setup: the name of a channel to play in Receive mode (`FARWIRE_RECEIVE`).
     receive_hint: Option<String>,
@@ -109,8 +135,10 @@ impl Engine {
             code_registered: false,
             next_code_try: now,
             rec_take: None,
+            rec_waiting: None,
             rec_rate: host_rate.max(1),
             pending_audio: Vec::new(),
+            pending_midi: Vec::new(),
             record_status: String::new(),
             timeline_key: None,
             clip_cache: HashMap::new(),
@@ -118,6 +146,9 @@ impl Engine {
             live: None,
             live_tmp: Vec::new(),
             live_out: Vec::new(),
+            midi_clip_cache: HashMap::new(),
+            live_midi: None,
+            midi_reset_pending: false,
             receive_hint: std::env::var("FARWIRE_RECEIVE").ok().filter(|s| !s.trim().is_empty()),
             param_pending: HashMap::new(),
             param_sent: HashMap::new(),
@@ -161,7 +192,7 @@ impl Engine {
     pub fn shutdown(&mut self) {
         self.drain_audio_thread();
         if self.rec_take.is_some() {
-            self.finish_take();
+            self.finish_take(None);
         }
         if let Some(c) = self.client.as_mut() {
             let _ = c.sync(&mut self.peer);
@@ -179,7 +210,7 @@ impl Engine {
             // A different room is a different session: start a fresh replica.
             if room != self.conn_key.1 {
                 if self.rec_take.is_some() {
-                    self.finish_take();
+                    self.finish_take(None);
                 }
                 self.reset_replica();
             }
@@ -244,6 +275,11 @@ impl Engine {
         self.timeline_key = None;
         self.live = None;
         self.shared.live_active.store(false, Ordering::Release);
+        self.midi_clip_cache.clear();
+        if self.live_midi.take().is_some() {
+            self.midi_reset_pending = true;
+        }
+        self.shared.live_midi_active.store(false, Ordering::Release);
         let old = self.shared.timeline.swap(Arc::new(Timeline::default()));
         self.graveyard.push((Instant::now(), old));
     }
@@ -289,7 +325,7 @@ impl Engine {
 
     fn create_room(&mut self, name: &str) {
         if self.rec_take.is_some() {
-            self.finish_take();
+            self.finish_take(None);
         }
         let name = if name.trim().is_empty() { "farwire session".to_string() } else { name.trim().to_string() };
         let (peer, invite) = Peer::create_room(Identity::from_secret(&self.secret), &name);
@@ -300,8 +336,7 @@ impl Engine {
             c.room_name = name;
             c.secret = room::b32(&invite.secret);
             c.code = room::new_code();
-            c.own_channel = None;
-            c.receive_channel = None;
+            c.clear_channels();
         }
         self.reset_replica();
         self.peer = peer;
@@ -321,8 +356,7 @@ impl Engine {
                 c.room_name.clear();
                 c.secret = room::b32(&invite.secret);
                 c.code.clear();
-                c.own_channel = None;
-                c.receive_channel = None;
+                c.clear_channels();
             }
             Ok(JoinTarget::Code { relay, code }) => {
                 let relay = relay.unwrap_or_else(|| self.config.read().relay.trim().to_string());
@@ -338,8 +372,7 @@ impl Engine {
                         c.room_name.clear();
                         c.secret.clear();
                         c.code = code;
-                        c.own_channel = None;
-                        c.receive_channel = None;
+                        c.clear_channels();
                     }
                     Ok(None) => self.status = format!("no session with code {code} on {relay}"),
                     Err(e) => self.status = format!("can't reach {relay}: {e}"),
@@ -351,7 +384,7 @@ impl Engine {
 
     fn leave(&mut self) {
         if self.rec_take.is_some() {
-            self.finish_take();
+            self.finish_take(None);
         }
         if let Some(c) = self.client.as_mut() {
             let _ = c.sync(&mut self.peer);
@@ -361,8 +394,7 @@ impl Engine {
         c.room_name.clear();
         c.secret.clear();
         c.code.clear();
-        c.own_channel = None;
-        c.receive_channel = None;
+        c.clear_channels();
     }
 
     fn keep_profile(&mut self) {
@@ -385,13 +417,22 @@ impl Engine {
 
     // ---- editor commands --------------------------------------------------
 
+    /// The channel the current mode records into or plays, if it exists and is the right kind.
     fn focus(&self) -> Option<OpId> {
-        let c = self.config.read();
-        match (self.mode)() {
-            Mode::Send => c.own_in_room(),
-            Mode::Receive => c.receive_in_room(),
+        let mode = (self.mode)();
+        self.config
+            .read()
+            .channel_for(mode)
+            .filter(|id| self.peer.session.channels.get(id).map_or(false, |ch| ch.midi == mode.is_midi()))
+    }
+
+    /// The mode that records into this instance's own channel of the current kind.
+    fn own_mode(&self) -> Mode {
+        if (self.mode)().is_midi() {
+            Mode::SendMidi
+        } else {
+            Mode::Send
         }
-        .filter(|id| self.peer.session.channels.contains_key(id))
     }
 
     fn handle_commands(&mut self) {
@@ -419,7 +460,8 @@ impl Engine {
                 }
                 Cmd::RenameOwn(name) => {
                     self.config.write().channel_name = name.clone();
-                    if let Some(own) = self.config.read().own_in_room() {
+                    let own = self.config.read().channel_for(self.own_mode());
+                    if let Some(own) = own {
                         if self.peer.session.channels.contains_key(&own) {
                             let _ = self.peer.rename_channel(own, &name);
                         }
@@ -427,8 +469,9 @@ impl Engine {
                 }
                 Cmd::NewOwnChannel => {
                     if self.rec_take.is_none() {
-                        self.config.write().own_channel = None;
-                        self.ensure_own_channel();
+                        let mode = self.own_mode();
+                        self.config.write().set_channel_for(mode, None);
+                        self.ensure_own_channel(mode == Mode::SendMidi);
                     }
                 }
                 Cmd::AddFx(kind) => {
@@ -483,10 +526,11 @@ impl Engine {
 
     // ---- recording (Send mode) -------------------------------------------
 
-    fn ensure_own_channel(&mut self) -> Option<OpId> {
+    fn ensure_own_channel(&mut self, midi: bool) -> Option<OpId> {
+        let mode = if midi { Mode::SendMidi } else { Mode::Send };
         let (own, room, name, me) = {
             let c = self.config.read();
-            (c.own_in_room(), c.room.trim().to_string(), c.channel_name.trim().to_string(), c.display_name.trim().to_string())
+            (c.channel_for(mode), c.room.trim().to_string(), c.channel_name.trim().to_string(), c.display_name.trim().to_string())
         };
         if let Some(own) = own {
             if self.peer.session.channels.contains_key(&own) {
@@ -499,37 +543,42 @@ impl Engine {
             self.record_status = "join a room before recording".into();
             return None;
         }
+        let what = if midi { "MIDI" } else { "channel" };
         let name = match (name.is_empty(), me.is_empty()) {
             (false, _) => name,
-            (true, false) => format!("{me}'s channel"),
-            (true, true) => format!("{}'s channel", short_id(&self.peer.actor())),
+            (true, false) => format!("{me}'s {what}"),
+            (true, true) => format!("{}'s {what}", short_id(&self.peer.actor())),
         };
-        let id = self.peer.create_channel(&name);
-        self.config.write().own_channel = Some((room, id));
-        Some(id)
+        match self.peer.try_create_channel(&name, midi) {
+            Ok(id) => {
+                self.config.write().set_channel_for(mode, Some(id));
+                Some(id)
+            }
+            Err(_) => {
+                self.record_status = "waiting to be in the session before recording".into();
+                None
+            }
+        }
     }
 
     fn drain_audio_thread(&mut self) {
         let piece = (self.rec_rate * SEND_PIECE_MS / 1000).max(1) as usize;
         while let Ok(msg) = self.io.from_rt.pop() {
             match msg {
-                ToNet::Start { pos, rate } => {
+                ToNet::Start { pos, rate, midi } => {
                     if self.rec_take.is_some() {
-                        self.finish_take();
+                        self.finish_take(None);
                     }
                     self.pending_audio.clear();
+                    self.pending_midi.clear();
                     self.rec_rate = rate.max(1);
-                    let started = self.ensure_own_channel().map(|ch| self.peer.start_take(ch, pos, rate));
-                    match started {
-                        Some(Ok(take)) => {
-                            self.rec_take = Some(take);
-                            self.record_status = "recording".into();
-                        }
-                        Some(Err(why)) => self.record_status = format!("can't record: {why}"),
-                        None => {}
-                    }
+                    self.rec_waiting = Some((pos, rate, midi, 0));
+                    self.try_start_take();
                 }
                 ToNet::Audio { len, data } => {
+                    if let Some(w) = self.rec_waiting.as_mut() {
+                        w.3 += len as u64; // not recorded: the take starts this much later
+                    }
                     if self.rec_take.is_some() {
                         self.pending_audio.extend_from_slice(&data[..len as usize]);
                         if self.pending_audio.len() >= piece {
@@ -538,21 +587,62 @@ impl Engine {
                         }
                     }
                 }
-                ToNet::Stop => {
+                ToNet::Midi { at, data } => {
                     if self.rec_take.is_some() {
-                        self.finish_take();
+                        self.pending_midi.push(MidiEvent { at, data });
+                    }
+                }
+                ToNet::Stop { len } => {
+                    self.rec_waiting = None;
+                    if self.rec_take.is_some() {
+                        self.finish_take(Some(len));
                     }
                 }
             }
         }
+        if self.rec_waiting.is_some() && self.rec_take.is_none() {
+            self.try_start_take();
+        }
+        // MIDI goes out every tick: a few milliseconds matter when someone is playing.
+        if !self.pending_midi.is_empty() {
+            let _ = self.peer.push_midi(&self.pending_midi);
+            self.pending_midi.clear();
+        }
     }
 
-    fn finish_take(&mut self) {
+    /// Starts the take the audio thread is recording, once there is a channel to put it in.
+    /// Audio that went by while waiting is not in the take, so the take starts later; MIDI
+    /// positions count from when the audio thread started, so a MIDI take keeps that start.
+    fn try_start_take(&mut self) {
+        let Some((pos, rate, midi, skipped)) = self.rec_waiting else { return };
+        let Some(ch) = self.ensure_own_channel(midi) else { return };
+        let start = if midi { pos } else { pos + skipped };
+        match self.peer.start_take(ch, start, rate) {
+            Ok(take) => {
+                self.rec_take = Some(take);
+                self.rec_waiting = None;
+                self.record_status = if midi { "playing live, recording".into() } else { "recording".into() };
+            }
+            Err(why) => {
+                // Not something waiting fixes (say, another take still open): give up on this one.
+                self.rec_waiting = None;
+                self.record_status = format!("can't record: {why}");
+            }
+        }
+    }
+
+    /// `len`: how many samples the take ran, when the audio thread said so.
+    fn finish_take(&mut self, len: Option<u64>) {
         if !self.pending_audio.is_empty() {
             let _ = self.peer.push_audio(&self.pending_audio);
             self.pending_audio.clear();
         }
-        self.record_status = match self.peer.end_take() {
+        if !self.pending_midi.is_empty() {
+            let _ = self.peer.push_midi(&self.pending_midi);
+            self.pending_midi.clear();
+        }
+        let ended = if self.peer.recording_midi() { self.peer.end_midi_take(len.unwrap_or(0)) } else { self.peer.end_take() };
+        self.record_status = match ended {
             Ok(_) => "take saved and sent".into(),
             Err(why) => format!("couldn't end take: {why}"),
         };
@@ -562,22 +652,30 @@ impl Engine {
     // ---- playback (Receive mode) ------------------------------------------
 
     fn update_receive(&mut self) {
+        let mode = (self.mode)();
         if let Some(hint) = &self.receive_hint {
-            if (self.mode)() == Mode::Receive && self.config.read().receive_in_room().is_none() {
-                let found = self.peer.session.channels.iter().find(|(_, ch)| ch.name.value == *hint).map(|(id, _)| *id);
+            if matches!(mode, Mode::Receive | Mode::ReceiveMidi) && self.config.read().channel_for(mode).is_none() {
+                let found = self
+                    .peer
+                    .session
+                    .channels
+                    .iter()
+                    .find(|(_, ch)| ch.name.value == *hint && ch.midi == mode.is_midi())
+                    .map(|(id, _)| *id);
                 if let Some(id) = found {
-                    let mut c = self.config.write();
-                    c.receive_channel = Some((c.room.clone(), id));
+                    self.config.write().set_channel_for(mode, Some(id));
                 }
             }
         }
-        let focus = if (self.mode)() == Mode::Receive { self.focus() } else { None };
-        self.update_timeline(focus);
-        self.update_live(focus);
+        let audio = if mode == Mode::Receive { self.focus() } else { None };
+        let midi = if mode == Mode::ReceiveMidi { self.focus() } else { None };
+        self.update_timeline(audio, midi);
+        self.update_live(audio);
+        self.update_live_midi(midi);
     }
 
-    fn update_timeline(&mut self, focus: Option<OpId>) {
-        let key = Some((self.peer.session.version, self.peer.blob_version, focus));
+    fn update_timeline(&mut self, focus: Option<OpId>, midi_focus: Option<OpId>) {
+        let key = Some((self.peer.session.version, self.peer.blob_version, focus, midi_focus));
         if key == self.timeline_key {
             return;
         }
@@ -619,8 +717,93 @@ impl Engine {
         let keep: std::collections::HashSet<OpId> = clips.iter().map(|c| c.take).collect();
         self.clip_cache.retain(|id, _| keep.contains(id));
         clips.sort_by_key(|c| c.take); // later takes win where they overlap
-        let old = self.shared.timeline.swap(Arc::new(Timeline { clips }));
+        let midi = self.midi_clips(midi_focus);
+        let old = self.shared.timeline.swap(Arc::new(Timeline { clips, midi }));
         self.graveyard.push((Instant::now(), old));
+    }
+
+    /// The finished takes on a MIDI channel, at the host's sample rate. A take that
+    /// ended with notes still down gets note offs at its end, so nothing hangs.
+    fn midi_clips(&mut self, focus: Option<OpId>) -> Vec<MidiClip> {
+        let mut clips = Vec::new();
+        if let Some(ch_id) = focus {
+            let host = self.host_rate as f64;
+            for (take_id, take) in &self.peer.session.channels[&ch_id].takes {
+                let Some((len, _)) = take.end else { continue }; // still live: played from the live stream
+                let Some(buf) = self.peer.midi_takes.get(take_id) else { continue };
+                let fresh = self.midi_clip_cache.get(take_id).map_or(true, |c| c.lossless != buf.lossless || c.len != buf.events.len());
+                if fresh {
+                    let ratio = host / take.sample_rate as f64;
+                    let mut events: Vec<MidiEvent> =
+                        buf.events.iter().map(|e| MidiEvent { at: (e.at as f64 * ratio).round() as u64, data: e.data }).collect();
+                    let mut held = HeldNotes::new();
+                    events.iter().for_each(|e| held.track(&e.data));
+                    let end = ((len as f64 * ratio).round() as u64).max(events.last().map_or(0, |e| e.at));
+                    held.release(|data| {
+                        events.push(MidiEvent { at: end, data });
+                        true
+                    });
+                    let start = (take.start_sample as f64 * ratio).round() as i64;
+                    self.midi_clip_cache.insert(*take_id, CachedMidiClip { lossless: buf.lossless, len: buf.events.len(), clip: events.into(), start });
+                }
+                let c = &self.midi_clip_cache[take_id];
+                clips.push(MidiClip { take: *take_id, start: c.start, events: c.clip.clone() });
+            }
+        }
+        let keep: std::collections::HashSet<OpId> = clips.iter().map(|c| c.take).collect();
+        self.midi_clip_cache.retain(|id, _| keep.contains(id));
+        clips
+    }
+
+    /// Hands the selected MIDI channel's live take to the audio thread as it arrives.
+    fn update_live_midi(&mut self, focus: Option<OpId>) {
+        if self.midi_reset_pending {
+            if self.io.live_midi.push(LiveMidi::Reset).is_err() {
+                return; // try again next tick; nothing may overtake the reset
+            }
+            self.midi_reset_pending = false;
+        }
+        let live_take = focus.and_then(|ch_id| {
+            self.peer.session.channels[&ch_id]
+                .takes
+                .iter()
+                // Unlike audio, a MIDI take is live before anything arrives: no one has played yet.
+                .filter(|(_, t)| t.end.is_none())
+                .map(|(id, t)| (*id, t.sample_rate))
+                .last()
+        });
+        let Some((take, rate)) = live_take else {
+            if self.live_midi.take().is_some() {
+                self.midi_reset_pending = self.io.live_midi.push(LiveMidi::Reset).is_err();
+            }
+            self.shared.live_midi_active.store(false, Ordering::Release);
+            return;
+        };
+        if self.live_midi.as_ref().map_or(true, |f| f.take != take) {
+            if self.live_midi.is_some() && self.io.live_midi.push(LiveMidi::Reset).is_err() {
+                self.midi_reset_pending = true;
+                return;
+            }
+            // Join near the live edge: only the last second of playing is passed on, so
+            // the first notes of a take that has only just started aren't lost.
+            let events = self.peer.midi_takes.get(&take).map_or(&[][..], |t| &t.events[..]);
+            let recent = events.last().map_or(0, |e| e.at).saturating_sub(rate.max(1) as u64);
+            let from = events.partition_point(|e| e.at < recent);
+            self.live_midi = Some(LiveMidiFeed { take, forwarded: from, rate: rate.max(1) });
+        }
+        let feed = self.live_midi.as_mut().expect("just set");
+        let events = self.peer.midi_takes.get(&take).map_or(&[][..], |t| &t.events[..]);
+        let ratio = self.host_rate as f64 / feed.rate as f64;
+        while feed.forwarded < events.len() {
+            let e = events[feed.forwarded];
+            let at = (e.at as f64 * ratio).round() as u64;
+            if self.io.live_midi.push(LiveMidi::Event { at, data: e.data }).is_err() {
+                self.shared.midi_dropped.fetch_add(1, Ordering::Relaxed);
+                break; // the audio thread is behind; the rest goes next tick
+            }
+            feed.forwarded += 1;
+        }
+        self.shared.live_midi_active.store(true, Ordering::Release);
     }
 
     fn update_live(&mut self, focus: Option<OpId>) {
@@ -696,6 +879,7 @@ impl Engine {
                 mine: ch.owner == me,
                 takes: ch.takes.len(),
                 live: ch.takes.values().any(|t| t.end.is_none()),
+                midi: ch.midi,
             }
         };
         let focus = self.focus();
@@ -773,17 +957,26 @@ impl Engine {
                 .takes
                 .iter()
                 .map(|(id, t)| {
-                    let buf = self.peer.takes.get(id);
-                    let len = t.end.map(|(l, _)| l as usize).or(buf.map(|b| b.samples.len())).unwrap_or(0);
+                    let (have, lossless) = match (self.peer.takes.get(id), self.peer.midi_takes.get(id)) {
+                        (Some(b), _) => (Some(b.samples.len()), b.lossless),
+                        (None, Some(m)) => (m.events.last().map(|e| e.at as usize + 1), m.lossless),
+                        (None, None) => (None, false),
+                    };
+                    let len = t.end.map(|(l, _)| l as usize).or(have).unwrap_or(0);
                     TakeView {
                         author: s.name_of(&t.author),
                         start_secs: t.start_sample as f64 / t.sample_rate as f64,
                         len_secs: len as f64 / t.sample_rate as f64,
-                        lossless: buf.map_or(false, |b| b.lossless),
+                        lossless,
                         live: t.end.is_none(),
                     }
                 })
                 .collect();
+            if let Some((newest_id, newest)) = ch.takes.iter().last() {
+                if let Some(m) = self.peer.midi_takes.get(newest_id) {
+                    snap.notes = piano_roll(&m.events, newest.end.map(|(l, _)| l));
+                }
+            }
             if let Some(newest) = ch.takes.keys().last().and_then(|id| self.peer.takes.get(id)) {
                 let bucket = (newest.samples.len() / PEAK_POINTS).max(1);
                 snap.peaks = audio::peaks(&newest.samples, bucket);
@@ -791,6 +984,33 @@ impl Engine {
         }
         *self.shared.snapshot.lock() = snap;
     }
+}
+
+/// Notes of a take as (start, end, note), as fractions of `len` (or of the last event).
+fn piano_roll(events: &[MidiEvent], len: Option<u64>) -> Vec<(f32, f32, u8)> {
+    const MAX_NOTES: usize = 400;
+    let span = len.unwrap_or(0).max(events.last().map_or(0, |e| e.at)).max(1) as f32;
+    let mut on: HashMap<(u8, u8), u64> = HashMap::new();
+    let mut notes = Vec::new();
+    for e in events {
+        let key = (e.data[0] & 0x0F, e.data[1]);
+        match e.data[0] & 0xF0 {
+            0x90 if e.data[2] > 0 => {
+                on.insert(key, e.at);
+            }
+            0x80 | 0x90 => {
+                if let Some(start) = on.remove(&key) {
+                    notes.push((start as f32 / span, e.at as f32 / span, e.data[1]));
+                }
+            }
+            _ => {}
+        }
+    }
+    // Still held (a live take): drawn to the end so far.
+    notes.extend(on.into_iter().map(|((_, note), start)| (start as f32 / span, 1.0, note)));
+    let skip = notes.len().saturating_sub(MAX_NOTES);
+    notes.drain(..skip);
+    notes
 }
 
 pub fn default_param(kind: FxKind) -> (&'static str, f32) {
