@@ -28,6 +28,7 @@ relay server it connects through.
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
 | `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
+| `vendor/nih_plug/` | nih-plug itself (ISC licence) with two fixes to CLAP state loading; see its `FARWIRE_PATCHES.md`. |
 | `.github/workflows/build.yml` | CI: tests, builds and packages for all three OSes. |
 
 ## Building
