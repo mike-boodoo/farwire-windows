@@ -308,17 +308,31 @@ fn exchange(s: &mut (impl Read + Write), req: &[u8]) -> Result<Vec<u8>, String> 
     }
 }
 
+/// Connects to the first address `host` resolves to that answers. A name like
+/// `localhost` can resolve to both `::1` and `127.0.0.1`, and the server may only
+/// listen on one of them.
+fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+    connect_any((host, port).to_socket_addrs()?, timeout)
+}
+
+/// The first of `addrs` that accepts a connection, else the last error.
+fn connect_any(addrs: impl IntoIterator<Item = std::net::SocketAddr>, timeout: Duration) -> io::Result<TcpStream> {
+    let mut last = io::Error::new(io::ErrorKind::NotFound, "the name resolved to no addresses");
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
 /// Sends one request to `ep`, at `path` or else at the path in its URL.
 fn request(ep: &Endpoint, path: Option<&str>, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
     let t = parse_url(&ep.url)?;
     let path = path.unwrap_or(&t.path);
     let shown = format!("{}:{}", t.host, t.port);
-    let sock = (t.host.as_str(), t.port)
-        .to_socket_addrs()
-        .map_err(|e| format!("can't resolve {shown}: {e}"))?
-        .next()
-        .ok_or_else(|| format!("can't resolve {shown}"))?;
-    let mut tcp = TcpStream::connect_timeout(&sock, timeout).map_err(|e| format!("can't reach {shown}: {e}"))?;
+    let mut tcp = connect(&t.host, t.port, timeout).map_err(|e| format!("can't reach {shown}: {e}"))?;
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
     let auth = if ep.token.is_empty() { String::new() } else { format!("Authorization: Bearer {}\r\n", ep.token.trim()) };
@@ -626,4 +640,23 @@ pub fn watch_messages_file(path: PathBuf, state: FeatureState, log: bool) {
             println!("{shown} changed; messages v{version}: {} line(s)", list.len());
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `localhost` can resolve to `::1` before `127.0.0.1` while a server listens on
+    /// only one of them: the client must move on to the next address.
+    #[test]
+    fn connect_tries_every_resolved_address() {
+        let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let live = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let t = Duration::from_secs(2);
+        let s = connect_any([dead, live_addr], t).expect("falls through to the address that answers");
+        assert_eq!(s.peer_addr().unwrap(), live_addr);
+        assert!(connect_any([dead], t).is_err());
+        assert!(connect_any([], t).is_err());
+    }
 }
