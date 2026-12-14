@@ -125,3 +125,49 @@ fn swap_fades_instead_of_jumping() {
     fx.process(&mut [&mut buf[..]], &shared.feature);
     assert!(fx.wet() > 0.0 && fx.wet() < 0.1, "one short block only starts the 50 ms fade: {}", fx.wet());
 }
+
+#[test]
+fn banner_messages_follow_the_server_and_survive_an_outage() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap().to_string();
+    let state = FeatureState::new(FeatureSpec::default());
+    let s = state.clone();
+    std::thread::spawn(move || feature::serve(listener, s, false));
+
+    let shared = Shared::new();
+    let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
+    let stop = Arc::new(AtomicBool::new(false));
+    let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+    let wait_for = |want: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if *shared.messages.lock() == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        panic!("banner never became {want:?}, is {:?}", shared.messages.lock());
+    };
+
+    // A deploy step announces itself while the plugin is open.
+    state.set_messages("Build 142 deployed\nReverb is on for tonight's session");
+    wait_for(&["Build 142 deployed", "Reverb is on for tonight's session"]);
+    state.set_messages("Build 143 deployed");
+    wait_for(&["Build 143 deployed"]);
+
+    // Server unreachable: the last messages stay up.
+    let dead = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
+    config.write().feature_server = dead;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !shared.feature_status.lock().contains("unreachable") && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*shared.messages.lock(), vec!["Build 143 deployed"]);
+
+    // No server set: the banner goes away.
+    config.write().feature_server.clear();
+    wait_for(&[]);
+    stop.store(true, Ordering::Relaxed);
+    poller.join().unwrap();
+}

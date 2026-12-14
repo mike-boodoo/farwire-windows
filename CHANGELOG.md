@@ -8,6 +8,10 @@
   `farwire-feature-server`, then swap with `farwire-feature-server push`, curl, or by
   editing a watched file. Swaps fade over 50 ms and never allocate on the audio thread;
   if the server goes away, the last feature keeps running.
+- Banner messages: the feature server can scroll messages across the top of the plugin
+  window, like a news ticker, and change them while the plugin is open
+  (`farwire-feature-server say`, `POST /messages`, or `--messages FILE`). A CI/CD step can
+  announce deploys there.
 
 ## 0.1.1
 

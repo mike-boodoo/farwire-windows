@@ -55,8 +55,8 @@ Installation and first-session steps are in [INSTALL.md](INSTALL.md).
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
-- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail.
-- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread.
+- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file).
+- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
 
 ## Remote features (preloaded effects)
@@ -88,6 +88,33 @@ leave out keep their values; unknown features are refused.
 - If the server stops answering, the last feature keeps running; clearing the box turns it off.
 - It only changes what this track plays. Send mode still records and shares the dry input.
 - Plain HTTP only. To reach a server that isn't on your network, tunnel it, e.g. `ssh -L 7450:localhost:7450 devbox`, then use `127.0.0.1:7450`.
+
+### Banner messages
+
+The same server can scroll messages across the top of the plugin window, like
+a news ticker: deploy notices, a message of the day, session times. The
+plugin picks up changes within a second, while it's open.
+
+    feature-server say host:7450 "Build 143 deployed" "Session at 8pm"
+    feature-server say host:7450                      # clears the banner
+    curl -X POST --data-binary $'first\nsecond' http://host:7450/messages
+
+or start the server with `--messages messages.txt` and edit that file (one
+message per line). Up to 20 messages of up to 200 characters each.
+
+A CI/CD pipeline can drive both at the end of a deploy, for example as a
+GitHub Actions step (`FARWIRE_FEATURE_SERVER` being a repository variable,
+reachable from the runner):
+
+    - name: Announce the deploy in farwire
+      run: |
+        target/release/feature-server push "$FARWIRE_FEATURE_SERVER" feature=reverb mix=0.3
+        target/release/feature-server say "$FARWIRE_FEATURE_SERVER" "Build ${{ github.run_number }} deployed"
+      env:
+        FARWIRE_FEATURE_SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
+
+The server has no authentication yet: anyone who can reach it can change the
+feature and the messages, so keep it on a private network or behind a tunnel.
 
 ## Sessions
 

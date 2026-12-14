@@ -20,6 +20,9 @@
 //!
 //! * `GET  /feature` returns the active feature.
 //! * `POST /feature` (or `PUT`) with such a body swaps it. The server bumps `version`.
+//! * `GET  /messages` returns the banner messages the plugin scrolls across its
+//!   window, one per line (after a `# version N` line).
+//! * `POST /messages` replaces them: one message per line; an empty body clears them.
 
 use crate::reverb::ReverbParams;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -31,6 +34,19 @@ use std::time::{Duration, SystemTime};
 
 /// Default port for `feature-server`.
 pub const DEFAULT_PORT: u16 = 7450;
+/// Most banner messages a server keeps, and the longest one, in characters.
+pub const MAX_MESSAGES: usize = 20;
+pub const MAX_MESSAGE_CHARS: usize = 200;
+
+/// Banner messages: one per line, `#` lines skipped, blank lines dropped, capped.
+pub fn parse_messages(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(|l| l.chars().filter(|c| !c.is_control()).take(MAX_MESSAGE_CHARS).collect())
+        .take(MAX_MESSAGES)
+        .collect()
+}
 
 /// The catalog of preloaded features. A server can only choose among these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -165,10 +181,20 @@ fn split_addr(addr: &str) -> (String, String) {
 }
 
 fn request(addr: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
+    let (hostport, path) = split_addr(addr);
+    request_path(addr, &hostport, &path, method, body, timeout)
+}
+
+/// The same server as `addr`, at another path.
+fn request_at(addr: &str, path: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
+    let (hostport, _) = split_addr(addr);
+    request_path(addr, &hostport, path, method, body, timeout)
+}
+
+fn request_path(addr: &str, hostport: &str, path: &str, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
     if addr.trim().starts_with("https://") {
         return Err("https is not supported; use http:// (e.g. through an SSH tunnel)".into());
     }
-    let (hostport, path) = split_addr(addr);
     let sock = hostport
         .to_socket_addrs()
         .map_err(|e| format!("can't resolve {hostport}: {e}"))?
@@ -203,17 +229,54 @@ pub fn push(addr: &str, changes: &str, timeout: Duration) -> Result<FeatureSpec,
     FeatureSpec::parse(&request(addr, "POST", &body, timeout)?)
 }
 
+/// The banner messages a server is showing. A server without them (404) has none.
+pub fn fetch_messages(addr: &str, timeout: Duration) -> Result<Vec<String>, String> {
+    match request_at(addr, "/messages", "GET", "", timeout) {
+        Ok(body) => Ok(parse_messages(&body)),
+        Err(e) if e.contains(" 404 ") => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Replaces a server's banner messages. An empty list clears them.
+pub fn push_messages(addr: &str, messages: &[String], timeout: Duration) -> Result<Vec<String>, String> {
+    Ok(parse_messages(&request_at(addr, "/messages", "POST", &messages.join("\n"), timeout)?))
+}
+
 // ---- server ---------------------------------------------------------------
 
 /// The active feature, shared between a server's connections and its file watcher.
 #[derive(Clone)]
 pub struct FeatureState {
     spec: Arc<Mutex<FeatureSpec>>,
+    /// (version, messages)
+    messages: Arc<Mutex<(u64, Vec<String>)>>,
 }
 
 impl FeatureState {
     pub fn new(initial: FeatureSpec) -> Self {
-        Self { spec: Arc::new(Mutex::new(initial)) }
+        Self { spec: Arc::new(Mutex::new(initial)), messages: Arc::new(Mutex::new((0, Vec::new()))) }
+    }
+
+    pub fn messages(&self) -> (u64, Vec<String>) {
+        self.messages.lock().unwrap().clone()
+    }
+
+    /// Replaces the banner messages (one per line) and bumps their version.
+    pub fn set_messages(&self, text: &str) -> (u64, Vec<String>) {
+        let mut m = self.messages.lock().unwrap();
+        *m = (m.0 + 1, parse_messages(text));
+        m.clone()
+    }
+
+    fn messages_text(&self) -> String {
+        let (version, list) = self.messages();
+        let mut out = format!("# version {version}\n");
+        for line in list {
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
     }
 
     pub fn get(&self) -> FeatureSpec {
@@ -272,9 +335,18 @@ fn handle(mut s: TcpStream, state: &FeatureState, log: bool) -> io::Result<()> {
             }
             Err(e) => respond(&mut s, "400 Bad Request", &format!("{e}\n")),
         },
+        ("GET", "/messages") => respond(&mut s, "200 OK", &state.messages_text()),
+        ("POST" | "PUT", "/messages") => {
+            let (version, list) = state.set_messages(&body);
+            if log {
+                println!("messages v{version}: {}", if list.is_empty() { "(cleared)".to_string() } else { list.join(" | ") });
+            }
+            respond(&mut s, "200 OK", &state.messages_text())
+        }
         ("GET", "/") => respond(&mut s, "200 OK", &format!(
-            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\n\nnow serving: {}\n",
-            state.get().summary()
+            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\nGET  /messages the banner messages, one per line\nPOST /messages replace them (empty body clears)\n\nnow serving: {}\nmessages: {}\n",
+            state.get().summary(),
+            state.messages().1.len()
         )),
         _ => respond(&mut s, "404 Not Found", "try GET /feature\n"),
     }
@@ -291,22 +363,41 @@ pub fn serve(listener: TcpListener, state: FeatureState, log: bool) {
     }
 }
 
-/// Watches a text file and applies it whenever it changes, so a developer can
-/// swap features by editing a file in their environment.
-pub fn watch_file(path: PathBuf, state: FeatureState, log: bool) {
+/// Calls `apply` with a file's text whenever the file changes.
+fn watch(path: PathBuf, apply: impl Fn(&str) + Send + 'static) {
     thread::spawn(move || {
         let mut last: Option<SystemTime> = None;
         loop {
             let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
             if modified.is_some() && modified != last {
                 last = modified;
-                match std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|t| state.apply(&t)) {
-                    Ok(spec) if log => println!("{} changed; swapped in: {}", path.display(), spec.summary()),
-                    Err(e) if log => eprintln!("{}: {e} (keeping {})", path.display(), state.get().summary()),
-                    _ => {}
+                if let Ok(text) = std::fs::read_to_string(&path) {
+                    apply(&text);
                 }
             }
             thread::sleep(Duration::from_millis(250));
+        }
+    });
+}
+
+/// Watches a text file and applies it whenever it changes, so a developer can
+/// swap features by editing a file in their environment.
+pub fn watch_file(path: PathBuf, state: FeatureState, log: bool) {
+    let shown = path.display().to_string();
+    watch(path, move |text| match state.apply(text) {
+        Ok(spec) if log => println!("{shown} changed; swapped in: {}", spec.summary()),
+        Err(e) if log => eprintln!("{shown}: {e} (keeping {})", state.get().summary()),
+        _ => {}
+    });
+}
+
+/// Watches a text file of banner messages (one per line) and serves it whenever it changes.
+pub fn watch_messages_file(path: PathBuf, state: FeatureState, log: bool) {
+    let shown = path.display().to_string();
+    watch(path, move |text| {
+        let (version, list) = state.set_messages(text);
+        if log {
+            println!("{shown} changed; messages v{version}: {} line(s)", list.len());
         }
     });
 }

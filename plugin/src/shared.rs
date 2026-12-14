@@ -196,6 +196,8 @@ pub struct Shared {
     pub feature: crate::feature::FeatureSlot,
     /// The feature server's state, in words, for the editor.
     pub feature_status: Mutex<String>,
+    /// Messages from the feature server, scrolled across the top of the window.
+    pub messages: Mutex<Vec<String>>,
 }
 
 impl Shared {

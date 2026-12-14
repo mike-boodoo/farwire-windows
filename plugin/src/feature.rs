@@ -7,6 +7,9 @@
 //! out over 50 ms, so a swap never clicks. The effect's memory is allocated in
 //! `initialize()`, so swapping allocates nothing on the audio thread.
 //!
+//! The same poll fetches the server's banner messages, which the editor scrolls
+//! across the top of the window.
+//!
 //! The insert only touches what this track plays. What Send mode records and
 //! shares is the dry input, as before.
 
@@ -134,7 +137,15 @@ pub fn poll_once(addr: &str, shared: &Shared, last: &mut Option<FeatureSpec>) ->
         if last.take().is_some() {
             shared.feature.store(&FeatureSpec::default());
         }
+        shared.messages.lock().clear();
         return "no feature server set: nothing preloaded is active".into();
+    }
+    // Banner messages: kept as they are while the server can't be reached.
+    if let Ok(list) = feature::fetch_messages(addr, Duration::from_millis(1500)) {
+        let mut shown = shared.messages.lock();
+        if *shown != list {
+            *shown = list;
+        }
     }
     match feature::fetch(addr, Duration::from_millis(1500)) {
         Ok(spec) => {

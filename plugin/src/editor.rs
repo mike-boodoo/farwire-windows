@@ -105,6 +105,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
         }
     }
 
+    let messages = st.shared.messages.lock().clone();
+    draw_ticker(ui, &messages);
     ui.heading("farwire");
     ui.label(RichText::new(format!("You are {}", snap.me)).weak());
     ui.add_space(4.0);
@@ -474,6 +476,33 @@ fn read_clipboard() -> Option<String> {
 }
 
 /// A filled status circle. Drawn rather than typed: the window's font has no "●".
+/// Banner scroll speed, in points per second.
+const TICKER_SPEED: f32 = 60.0;
+const TICKER_SEPARATOR: &str = "     •     ";
+
+/// The feature server's messages, scrolling right to left like a news ticker.
+fn draw_ticker(ui: &mut egui::Ui, messages: &[String]) {
+    if messages.is_empty() {
+        return;
+    }
+    let text = format!("{}{TICKER_SEPARATOR}", messages.join(TICKER_SEPARATOR));
+    let color = Color32::from_rgb(240, 240, 240);
+    let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(13.0), color);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y + 8.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(38, 58, 92));
+    let width = galley.size().x.max(1.0);
+    let offset = (ui.input(|i| i.time) as f32 * TICKER_SPEED) % width;
+    // Draw the strip as many times as it takes to fill the bar, so it wraps without a gap.
+    let mut x = rect.left() - offset;
+    while x < rect.right() {
+        painter.galley(egui::pos2(x, rect.top() + 4.0), galley.clone(), color);
+        x += width;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+    ui.add_space(4.0);
+}
+
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);

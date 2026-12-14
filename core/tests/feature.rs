@@ -97,3 +97,57 @@ fn reverb_rings_on_after_the_input_stops_and_is_deterministic() {
     assert!(energy(&a[..48]) == 0.0, "no output before the shortest delay line");
     assert!(a.iter().all(|(l, r)| l.is_finite() && r.is_finite() && l.abs() < 1.0 && r.abs() < 1.0));
 }
+
+#[test]
+fn banner_messages_are_served_replaced_and_cleared() {
+    let (addr, state) = start(FeatureSpec::default());
+    assert!(feature::fetch_messages(&addr, T).unwrap().is_empty());
+
+    let set = feature::push_messages(&addr, &["Build 142 deployed".into(), "  ".into(), "Session at 8pm".into()], T).unwrap();
+    assert_eq!(set, vec!["Build 142 deployed", "Session at 8pm"], "blank lines are dropped");
+    assert_eq!(feature::fetch_messages(&format!("http://{addr}/feature"), T).unwrap(), set);
+    assert_eq!(state.messages().0, 1);
+
+    // Messages don't touch the feature, and vice versa.
+    assert_eq!(feature::fetch(&addr, T).unwrap().version, 0);
+    feature::push(&addr, "feature=reverb", T).unwrap();
+    assert_eq!(feature::fetch_messages(&addr, T).unwrap(), set);
+
+    assert!(feature::push_messages(&addr, &[], T).unwrap().is_empty());
+    assert!(feature::fetch_messages(&addr, T).unwrap().is_empty());
+}
+
+#[test]
+fn banner_messages_are_capped_and_stripped() {
+    let long = "x".repeat(500);
+    let text = format!("# a comment\n{long}\nbell\x07here\n{}", (0..40).map(|i| format!("m{i}")).collect::<Vec<_>>().join("\n"));
+    let list = feature::parse_messages(&text);
+    assert_eq!(list.len(), feature::MAX_MESSAGES);
+    assert_eq!(list[0].chars().count(), feature::MAX_MESSAGE_CHARS);
+    assert_eq!(list[1], "bellhere");
+}
+
+#[test]
+fn editing_the_messages_file_changes_the_banner() {
+    let dir = std::env::temp_dir().join(format!("farwire-messages-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("messages.txt");
+    std::fs::write(&path, "first\n").unwrap();
+    let (addr, state) = start(FeatureSpec::default());
+    feature::watch_messages_file(path.clone(), state, false);
+    let wait_for = |want: &[&str]| {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if feature::fetch_messages(&addr, T).unwrap() == want {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("banner never became {want:?}");
+    };
+    wait_for(&["first"]);
+    std::thread::sleep(Duration::from_millis(1100));
+    std::fs::write(&path, "second\nthird\n").unwrap();
+    wait_for(&["second", "third"]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
