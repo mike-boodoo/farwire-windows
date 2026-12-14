@@ -5,8 +5,9 @@ and the others see it appear and hear it live in their own DAW. They can put
 effects on it without touching the original. Every take and effect is signed
 by the person who made it.
 
-This repo builds a VST3 and CLAP plugin for macOS, Windows and Linux, plus the
-relay server it connects through.
+This repo builds a VST3 and CLAP plugin for Windows and Linux, plus the relay
+server it connects through. macOS builds are moving to a separate repository;
+the code still builds on a Mac (see Building).
 
 ## Layout
 
@@ -32,7 +33,7 @@ relay server it connects through.
 | `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
 | `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
 | `vendor/nih_plug/` | nih-plug itself (ISC licence) with two fixes to CLAP state loading; see its `FARWIRE_PATCHES.md`. |
-| `.github/workflows/build.yml` | CI: tests, builds and packages for all three OSes; builds, signs and publishes the reverb module. |
+| `.github/workflows/build.yml` | CI: tests, builds and packages for Windows and Linux; builds, signs and publishes the reverb module. |
 | `.github/workflows/feature.yml` | "Switch the effect": turns the reverb off or on in every connected plugin, run by hand. |
 
 ## Building
@@ -47,7 +48,7 @@ Install Rust (https://rustup.rs), then from the repo root:
 
 The relay is `cargo build --release -p farwire --bin relay`.
 
-Or push this repo to GitHub: the workflow builds all three platforms and
+Or push this repo to GitHub: the workflow builds Windows and Linux and
 uploads a zip for each. Pushing a tag like `v0.1.0` also attaches the zips to
 a GitHub release.
 
@@ -138,7 +139,7 @@ or start the server with `--messages messages.txt` and edit that file (one
 message per line). Up to 20 messages of up to 200 characters each.
 
 CI announces every build this way: the `announce` job in
-`.github/workflows/build.yml` runs after all three builds pass on `main` (and on
+`.github/workflows/build.yml` runs after the Windows, Linux and module builds pass on `main` (and on
 release tags) and posts "farwire build N deployed (sha)" plus the commit's subject
 to the banner. To turn it on, add in the repository's Settings → Secrets and
 variables → Actions:
@@ -229,7 +230,7 @@ loads the built plugin binaries in real hosts. CI runs it on every push.
    the command-line producer's 660 Hz tone live.
 4. **The plugin window**, opened inside Carla on a virtual display, screenshotted.
 
-Not covered here: the macOS and Windows builds (CI builds them; nobody has
+Not covered here: the Windows build (CI builds it; nobody has
 opened them in a DAW yet), Audio Unit and AAX hosts, and running inside a full
 Ardour session. Ardour's headless scripting can't load VST3 plugins.
 
