@@ -15,6 +15,9 @@ relay server it connects through.
 | `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
 | `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
 | `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
+| `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
+| `core/src/reverb.rs` | The preloaded reverb. |
+| `plugin/src/feature.rs` | The plugin's side: polls the feature server, fades the chosen effect in and out on the audio thread. |
 | `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
 | `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
 | `plugin/src/rt.rs` | Audio-thread code: no allocation, no locks. |
@@ -53,7 +56,95 @@ Installation and first-session steps are in [INSTALL.md](INSTALL.md).
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
+- `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
+- `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+
+## Remote features (preloaded effects)
+
+The plugin ships with effects already loaded, and a **feature server** decides
+which one runs on the plugin's output. Because the server only names a
+preloaded effect and its settings, it can swap one in or out of every running
+plugin at any moment, from wherever it runs (a dev box, a cloud environment),
+without rebuilding or reloading the plugin. Today the catalog is `reverb` and
+`none`.
+
+Run the server where you develop (it starts out serving the reverb):
+
+    cargo run --release -p farwire --bin feature-server -- 0.0.0.0:7450 --file feature.txt
+
+It prints a **write token**; changes need it (set your own with `--token` or
+`FARWIRE_FEATURE_TOKEN`). Put the server's address in the plugin's **Feature
+server** box (`host:7450`), or set `FARWIRE_FEATURE_SERVER`. Within a second the
+plugin shows `Feature: reverb (...) v0 from host:7450` and you hear the reverb.
+Then swap:
+
+    export FARWIRE_FEATURE_TOKEN=<the write token>
+    feature-server push host:7450 feature=none
+    feature-server push host:7450 feature=reverb mix=0.5 room=0.9
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary 'feature = none' http://host:7450/feature
+
+or, from GitHub, open **Actions > Switch the effect > Run workflow** and pick
+`none` to turn the reverb off in every connected plugin (or `reverb` to turn it
+back on). It uses the same `FARWIRE_FEATURE_SERVER` variable and
+`FARWIRE_FEATURE_TOKEN` secret as the deploy announcement below.
+
+Or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
+leave out keep their values; unknown features are refused.
+
+- The plugin asks once a second (`GET /feature`). Swaps fade over 50 ms.
+- The effect's memory is allocated when the plugin starts, so a swap never allocates on the audio thread.
+- If the server stops answering, the last feature keeps running; clearing the box turns it off.
+- It only changes what this track plays. Send mode still records and shares the dry input.
+
+### HTTPS and tokens
+
+- **Write token.** Changing the feature or the messages always needs the write
+  token (`Authorization: Bearer <token>`). Without `--token` the server makes a
+  random one and prints it. Plugins never need it.
+- **Read token (optional).** With `--read-token T`, reading needs `T` (or the
+  write token) as well. Put it in the plugin's **Feature token** box or
+  `FARWIRE_FEATURE_TOKEN`. Without it, anyone who can reach the server can read.
+- **HTTPS with a real certificate.** `--cert fullchain.pem --key privkey.pem`
+  (e.g. from Let's Encrypt). Plugins use `https://host:7450`, and the usual
+  public certificate authorities are trusted. A reverse proxy or tunnel that
+  terminates TLS works too: point plugins at its `https://` address (port 443 by default).
+- **HTTPS for a dev box.** `--self-signed cert.pem [--name devbox.lan]` makes a
+  certificate for `localhost`, `127.0.0.1` and each `--name`, and writes it to
+  `cert.pem`. Copy that file to each machine that talks to the server and set
+  `FARWIRE_FEATURE_CA=/path/to/cert.pem` (for the plugin and for `push`/`say`, or
+  `--ca` on `push`/`say`, or `curl --cacert`).
+- Over plain HTTP tokens travel in the clear, and the server warns when it listens
+  on a non-local address without TLS. Use HTTPS, or a tunnel such as
+  `ssh -L 7450:localhost:7450 devbox` and `127.0.0.1:7450`.
+- The plugin shows `(secure)` after the address when it's talking HTTPS, and
+  "refused the token" when the server wants a token it doesn't have.
+
+### Banner messages
+
+The same server can scroll messages across the top of the plugin window, like
+a news ticker: deploy notices, a message of the day, session times. The
+plugin picks up changes within a second, while it's open.
+
+    feature-server say host:7450 "Build 143 deployed" "Session at 8pm"
+    feature-server say host:7450                      # clears the banner
+    curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary $'first\nsecond' http://host:7450/messages
+
+or start the server with `--messages messages.txt` and edit that file (one
+message per line). Up to 20 messages of up to 200 characters each.
+
+CI announces every build this way: the `announce` job in
+`.github/workflows/build.yml` runs after all three builds pass on `main` (and on
+release tags) and posts "farwire build N deployed (sha)" plus the commit's subject
+to the banner. To turn it on, add in the repository's Settings → Secrets and
+variables → Actions:
+
+- variable `FARWIRE_FEATURE_SERVER`: the server's address, reachable from GitHub's runners (e.g. `https://features.example.com:7450`)
+- secret `FARWIRE_FEATURE_TOKEN`: its write token
+- optional variable `FARWIRE_DEPLOY_FEATURE`: also swap the effect on each deploy, e.g. `feature=reverb mix=0.3`
+- optional variable `FARWIRE_FEATURE_CA`: the server's certificate (PEM text), if it is self-signed
+
+Without `FARWIRE_FEATURE_SERVER` the job is skipped.
 
 ## Sessions
 

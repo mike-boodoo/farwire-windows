@@ -1,0 +1,76 @@
+# Switches the effect every connected farwire plugin is playing, from the
+# Actions tab: Actions > "Switch the effect" > Run workflow. Choose "none" to turn
+# the reverb off everywhere, "reverb" to turn it back on.
+#
+# Uses the same settings as the build's announce job:
+#   variable FARWIRE_FEATURE_SERVER  the server's address, e.g. https://features.example.com:7450
+#   secret   FARWIRE_FEATURE_TOKEN   its write token
+#   variable FARWIRE_FEATURE_CA      optional: its certificate (PEM text), if it is self-signed
+name: Switch the effect
+
+on:
+  workflow_dispatch:
+    inputs:
+      feature:
+        description: Effect for every connected plugin
+        type: choice
+        options: [none, reverb]
+        default: none
+      mix:
+        description: "Reverb mix, 0 to 1 (blank: keep the current one)"
+        required: false
+        default: ""
+      announce:
+        description: "Banner message for every plugin; replaces the current ones (blank: leave the banner alone)"
+        required: false
+        default: ""
+
+permissions: {}
+
+jobs:
+  switch:
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Tell the feature server
+        env:
+          SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
+          TOKEN: ${{ secrets.FARWIRE_FEATURE_TOKEN }}
+          FEATURE_CA: ${{ vars.FARWIRE_FEATURE_CA }}
+          FEATURE: ${{ inputs.feature }}
+          MIX: ${{ inputs.mix }}
+          ANNOUNCE: ${{ inputs.announce }}
+        run: |
+          set -euo pipefail
+          if [ -z "$SERVER" ] || [ -z "$TOKEN" ]; then
+            echo "::error::Set the FARWIRE_FEATURE_SERVER variable and the FARWIRE_FEATURE_TOKEN secret first"
+            exit 1
+          fi
+          case "$SERVER" in
+            http://*|https://*) url="$SERVER" ;;
+            *) url="http://$SERVER" ;;
+          esac
+          case "$url" in
+            http://*:*|https://*) ;;
+            *) url="$url:7450" ;;
+          esac
+          url="${url%/}"
+          ca=()
+          if [ -n "$FEATURE_CA" ]; then
+            printf '%s\n' "$FEATURE_CA" > ca.pem
+            ca=(--cacert ca.pem)
+          fi
+          body="feature = $FEATURE"
+          if [ -n "$MIX" ]; then
+            case "$MIX" in
+              ''|*[!0-9.]*) echo "::error::mix must be a number from 0 to 1"; exit 1 ;;
+            esac
+            body="$body"$'\n'"mix = $MIX"
+          fi
+          curl -fsS "${ca[@]}" -X POST -H "Authorization: Bearer $TOKEN" \
+            --data-binary "$body" "$url/feature" > /dev/null
+          if [ -n "$ANNOUNCE" ]; then
+            curl -fsS "${ca[@]}" -X POST -H "Authorization: Bearer $TOKEN" \
+              --data-binary "$ANNOUNCE" "$url/messages" > /dev/null
+          fi
+          echo "The feature server now serves:"
+          curl -fsS "${ca[@]}" -H "Authorization: Bearer $TOKEN" "$url/feature" | tee -a "$GITHUB_STEP_SUMMARY"

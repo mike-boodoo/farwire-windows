@@ -27,6 +27,8 @@ struct Ui {
     /// (joining with a link sets the relay) without fighting what's being typed.
     seen_relay: String,
     seen_name: String,
+    feature_server: String,
+    feature_token: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
@@ -58,6 +60,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         print_gain: None,
         seen_relay: String::new(),
         seen_name: String::new(),
+        feature_server: String::new(),
+        feature_token: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -77,6 +81,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             ui.name = c.display_name.clone();
             ui.seen_name = c.display_name.clone();
             ui.channel_name = c.channel_name.clone();
+            ui.feature_server = c.feature_server.clone();
+            ui.feature_token = c.feature_token.clone();
         },
         |ctx, setter, ui| {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -102,6 +108,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
         }
     }
 
+    let messages = st.shared.messages.lock().clone();
+    draw_ticker(ui, &messages);
     ui.heading("farwire");
     ui.label(RichText::new(format!("You are {}", snap.me)).weak());
     ui.add_space(4.0);
@@ -129,7 +137,36 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             params.config.write().display_name = st.seen_name.clone();
         }
         ui.end_row();
+        ui.label("Feature server");
+        if ui
+            .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 or https://host (optional)").desired_width(200.0))
+            .on_hover_text("A farwire feature server picks which preloaded effect (e.g. reverb) runs on this track, and can swap it at any time")
+            .changed()
+        {
+            params.config.write().feature_server = st.feature_server.trim().to_string();
+        }
+        ui.end_row();
+        ui.label("Feature token");
+        if ui
+            .add(egui::TextEdit::singleline(&mut st.feature_token).password(true).hint_text("only if the server needs one").desired_width(200.0))
+            .on_hover_text("The token the feature server's owner gave you, if it requires one to read")
+            .changed()
+        {
+            params.config.write().feature_token = st.feature_token.trim().to_string();
+        }
+        ui.end_row();
     });
+    {
+        let status = st.shared.feature_status.lock().clone();
+        if !status.is_empty() {
+            let kind = st.shared.feature.kind();
+            let color = if kind == farwire::feature::FeatureKind::None { Color32::GRAY } else { GREEN };
+            ui.horizontal(|ui| {
+                status_dot(ui, color);
+                ui.label(RichText::new(format!("Feature: {status}")).weak());
+            });
+        }
+    }
     let save_identity = |st: &Ui| {
         let mut c = st.params.config.write();
         c.relay = st.relay.trim().to_string();
@@ -451,6 +488,33 @@ fn read_clipboard() -> Option<String> {
 }
 
 /// A filled status circle. Drawn rather than typed: the window's font has no "●".
+/// Banner scroll speed, in points per second.
+const TICKER_SPEED: f32 = 60.0;
+const TICKER_SEPARATOR: &str = "     •     ";
+
+/// The feature server's messages, scrolling right to left like a news ticker.
+fn draw_ticker(ui: &mut egui::Ui, messages: &[String]) {
+    if messages.is_empty() {
+        return;
+    }
+    let text = format!("{}{TICKER_SEPARATOR}", messages.join(TICKER_SEPARATOR));
+    let color = Color32::from_rgb(240, 240, 240);
+    let galley = ui.painter().layout_no_wrap(text, egui::FontId::proportional(13.0), color);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), galley.size().y + 8.0), egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 3.0, Color32::from_rgb(38, 58, 92));
+    let width = galley.size().x.max(1.0);
+    let offset = (ui.input(|i| i.time) as f32 * TICKER_SPEED) % width;
+    // Draw the strip as many times as it takes to fill the bar, so it wraps without a gap.
+    let mut x = rect.left() - offset;
+    while x < rect.right() {
+        painter.galley(egui::pos2(x, rect.top() + 4.0), galley.clone(), color);
+        x += width;
+    }
+    ui.ctx().request_repaint_after(Duration::from_millis(16));
+    ui.add_space(4.0);
+}
+
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(egui::vec2(12.0, 12.0), egui::Sense::hover());
     ui.painter().circle_filled(rect.center(), 5.0, color);

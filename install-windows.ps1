@@ -11,7 +11,7 @@
     C:\Program Files\Common Files\CLAP\farwire.clap
   Copying there needs administrator permission; if you decline, it installs to your
   user plug-in folders instead (%LOCALAPPDATA%\Programs\Common\VST3 and \CLAP).
-  It also puts farwire-relay.exe and farwire-session.exe in the "dist" folder.
+  It also puts farwire-relay.exe, farwire-session.exe and farwire-feature-server.exe in the "dist" folder.
 
 .PARAMETER UserOnly
   Install into your user plug-in folders without asking for administrator permission.
@@ -139,7 +139,7 @@ Push-Location $Root
 try {
     & cargo xtask bundle farwire-plugin --release
     if ($LASTEXITCODE -ne 0) { throw 'Building the plugin failed. See the messages above.' }
-    & cargo build --release -p farwire --bin relay --bin session
+    & cargo build --release -p farwire --bin relay --bin session --bin feature-server
     if ($LASTEXITCODE -ne 0) { throw 'Building the relay failed. See the messages above.' }
 } finally {
     Pop-Location
@@ -151,6 +151,7 @@ $Dist = Join-Path $Root 'dist'
 New-Item -ItemType Directory -Force -Path $Dist | Out-Null
 Copy-Item -Force (Join-Path $Root 'target\release\relay.exe') (Join-Path $Dist 'farwire-relay.exe')
 Copy-Item -Force (Join-Path $Root 'target\release\session.exe') (Join-Path $Dist 'farwire-session.exe')
+Copy-Item -Force (Join-Path $Root 'target\release\feature-server.exe') (Join-Path $Dist 'farwire-feature-server.exe')
 Done "built: $Built"
 
 # ---------------------------------------------------------------- 4. install

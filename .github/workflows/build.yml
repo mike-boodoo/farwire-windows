@@ -63,12 +63,18 @@ jobs:
             cargo build --release -p farwire --bin relay --target x86_64-apple-darwin
             lipo -create -output target/bundled/farwire-relay \
               target/aarch64-apple-darwin/release/relay target/x86_64-apple-darwin/release/relay
+            cargo build --release -p farwire --bin feature-server --target aarch64-apple-darwin
+            cargo build --release -p farwire --bin feature-server --target x86_64-apple-darwin
+            lipo -create -output target/bundled/farwire-feature-server \
+              target/aarch64-apple-darwin/release/feature-server target/x86_64-apple-darwin/release/feature-server
           elif [ "$RUNNER_OS" = "Windows" ]; then
-            cargo build --release -p farwire --bin relay
+            cargo build --release -p farwire --bin relay --bin feature-server
             cp target/release/relay.exe target/bundled/farwire-relay.exe
+            cp target/release/feature-server.exe target/bundled/farwire-feature-server.exe
           else
-            cargo build --release -p farwire --bin relay
+            cargo build --release -p farwire --bin relay --bin feature-server
             cp target/release/relay target/bundled/farwire-relay
+            cp target/release/feature-server target/bundled/farwire-feature-server
           fi
 
       - name: Validate CLAP
@@ -119,3 +125,66 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: farwire-*.zip
+
+  # Tells every open farwire plugin about the new build: posts it to the banner that
+  # scrolls across the plugin window, through the feature server.
+  # Runs after all three builds pass, on pushes to main and on release tags.
+  # Needs, in Settings > Secrets and variables > Actions:
+  #   variable FARWIRE_FEATURE_SERVER  the server's address, e.g. https://features.example.com:7450
+  #   secret   FARWIRE_FEATURE_TOKEN   its write token
+  # Optional variables:
+  #   FARWIRE_DEPLOY_FEATURE  also swap the effect, e.g. "feature=reverb mix=0.3"
+  #   FARWIRE_FEATURE_CA      the server's certificate (PEM text), if it is self-signed
+  # Without FARWIRE_FEATURE_SERVER the job is skipped.
+  announce:
+    if: >-
+      vars.FARWIRE_FEATURE_SERVER != '' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    needs: plugin
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: farwire-linux-x86_64
+
+      - name: Announce the build in farwire
+        env:
+          FARWIRE_FEATURE_SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
+          FARWIRE_FEATURE_TOKEN: ${{ secrets.FARWIRE_FEATURE_TOKEN }}
+          DEPLOY_FEATURE: ${{ vars.FARWIRE_DEPLOY_FEATURE }}
+          FEATURE_CA: ${{ vars.FARWIRE_FEATURE_CA }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          RUN_NUMBER: ${{ github.run_number }}
+          SHA: ${{ github.sha }}
+          COMMIT_MESSAGE: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FARWIRE_FEATURE_TOKEN" ]; then
+            echo "::error::FARWIRE_FEATURE_SERVER is set but the FARWIRE_FEATURE_TOKEN secret is missing"
+            exit 1
+          fi
+          unzip -q farwire-linux-x86_64.zip -d farwire
+          fs=farwire/farwire-feature-server
+          chmod +x "$fs"
+          if [ -n "$FEATURE_CA" ]; then
+            printf '%s\n' "$FEATURE_CA" > feature-ca.pem
+            export FARWIRE_FEATURE_CA="$PWD/feature-ca.pem"
+          fi
+          if [ "$REF_TYPE" = tag ]; then
+            what="farwire $REF_NAME released"
+          else
+            what="farwire build $RUN_NUMBER deployed (${SHA:0:7})"
+          fi
+          subject="$(printf '%s' "$COMMIT_MESSAGE" | head -n 1 | cut -c1-120)"
+          if [ -n "$DEPLOY_FEATURE" ]; then
+            # Word splitting is intended: "feature=reverb mix=0.3" is two settings.
+            # shellcheck disable=SC2086
+            "$fs" push "$FARWIRE_FEATURE_SERVER" $DEPLOY_FEATURE
+          fi
+          if [ -n "$subject" ]; then
+            "$fs" say "$FARWIRE_FEATURE_SERVER" "$what" "$subject"
+          else
+            "$fs" say "$FARWIRE_FEATURE_SERVER" "$what"
+          fi

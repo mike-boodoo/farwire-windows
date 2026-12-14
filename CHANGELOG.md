@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- A **Switch the effect** workflow (Actions tab, run by hand) turns the reverb off or on in every connected plugin, and can post a banner message.
+- Remote features: a feature server picks which *preloaded* effect runs on the plugin's
+  output, and can swap it in or out at any moment. The first preloaded effect is a
+  stereo reverb. Point the new "Feature server" box (or `FARWIRE_FEATURE_SERVER`) at
+  `farwire-feature-server`, then swap with `farwire-feature-server push`, curl, or by
+  editing a watched file. Swaps fade over 50 ms and never allocate on the audio thread;
+  if the server goes away, the last feature keeps running.
+- Banner messages: the feature server can scroll messages across the top of the plugin
+  window, like a news ticker, and change them while the plugin is open
+  (`farwire-feature-server say`, `POST /messages`, or `--messages FILE`). A CI/CD step can
+  announce deploys there.
+- The feature server speaks HTTPS (`--cert`/`--key`, or `--self-signed` for a dev box)
+  and requires a write token for every change; it can also require a read token. The
+  plugin has a "Feature token" box and accepts `https://` addresses; `push` and `say`
+  take `--token` and `--ca`, or `FARWIRE_FEATURE_TOKEN` and `FARWIRE_FEATURE_CA`.
+- CI announces each build on `main` (and each release tag) in the plugin's banner, once
+  the `FARWIRE_FEATURE_SERVER` variable and `FARWIRE_FEATURE_TOKEN` secret are set.
 - CLAP: loading a saved state now tells the host to re-read the parameter values,
   so automation lanes and the host's parameter view no longer go stale after a project
   or preset loads.

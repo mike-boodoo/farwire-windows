@@ -49,6 +49,14 @@ pub struct Config {
     pub own_channel: Option<(String, OpId)>,
     /// The channel this instance plays in Receive mode, and the room it lives in.
     pub receive_channel: Option<(String, OpId)>,
+    /// A farwire feature server (`host:port`, `http://host:port` or `https://host`) that picks which
+    /// preloaded effect runs on this track. Empty: none.
+    #[serde(default)]
+    pub feature_server: String,
+    /// Token for a feature server that requires one to read (its read or write token).
+    /// Saved with the project, like the invite secret.
+    #[serde(default)]
+    pub feature_token: String,
 }
 
 impl Config {
@@ -188,6 +196,12 @@ pub struct Shared {
     pub underruns: AtomicU64,
     pub snapshot: Mutex<Snapshot>,
     pub commands: Mutex<Vec<Cmd>>,
+    /// The preloaded effect the feature server has swapped in.
+    pub feature: crate::feature::FeatureSlot,
+    /// The feature server's state, in words, for the editor.
+    pub feature_status: Mutex<String>,
+    /// Messages from the feature server, scrolled across the top of the window.
+    pub messages: Mutex<Vec<String>>,
 }
 
 impl Shared {

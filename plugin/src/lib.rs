@@ -7,6 +7,7 @@
 
 pub mod editor;
 pub mod engine;
+pub mod feature;
 pub mod gl_probe;
 pub mod identity;
 pub mod rt;
@@ -25,7 +26,9 @@ pub struct Farwire {
     params: Arc<FarwireParams>,
     shared: Arc<Shared>,
     rt: Option<RtState>,
+    feature: Option<feature::FeatureInsert>,
     engine_stop: Option<Arc<AtomicBool>>,
+    feature_stop: Option<Arc<AtomicBool>>,
     gains: Vec<f32>,
 }
 
@@ -84,7 +87,7 @@ impl Default for FarwireParams {
 
 impl Default for Farwire {
     fn default() -> Self {
-        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), rt: None, engine_stop: None, gains: Vec::new() }
+        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), rt: None, feature: None, engine_stop: None, feature_stop: None, gains: Vec::new() }
     }
 }
 
@@ -92,6 +95,9 @@ impl Farwire {
     fn stop_engine(&mut self) {
         if let Some(stop) = self.engine_stop.take() {
             // The thread finishes any take in progress and exits on its own.
+            stop.store(true, Ordering::Relaxed);
+        }
+        if let Some(stop) = self.feature_stop.take() {
             stop.store(true, Ordering::Relaxed);
         }
     }
@@ -105,7 +111,9 @@ impl Drop for Farwire {
 
 /// Headless setup for render servers and automated tests: when the project has no
 /// session saved, `FARWIRE_RELAY`, `FARWIRE_NAME` and `FARWIRE_JOIN` (an invite link or
-/// code) fill it in, and `FARWIRE_RECEIVE` names the channel Receive mode plays.
+/// code) fill it in, `FARWIRE_RECEIVE` names the channel Receive mode plays, and
+/// `FARWIRE_FEATURE_SERVER` (with `FARWIRE_FEATURE_TOKEN`) names the feature server that
+/// picks the preloaded effect.
 /// A session saved in the project always wins.
 fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
     let join = {
@@ -113,6 +121,16 @@ fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
         if c.relay.is_empty() {
             if let Ok(relay) = std::env::var("FARWIRE_RELAY") {
                 c.relay = relay;
+            }
+        }
+        if c.feature_server.is_empty() {
+            if let Ok(addr) = std::env::var("FARWIRE_FEATURE_SERVER") {
+                c.feature_server = addr;
+            }
+        }
+        if c.feature_token.is_empty() {
+            if let Ok(token) = std::env::var("FARWIRE_FEATURE_TOKEN") {
+                c.feature_token = token;
             }
         }
         if c.display_name.is_empty() {
@@ -174,6 +192,8 @@ impl Plugin for Farwire {
 
         self.rt = Some(RtState::new(self.shared.clone(), to_net, live_rx, rate, max_block));
         self.gains = vec![1.0; max_block];
+        // Every preloaded feature is allocated now, so the server can swap them in at any time.
+        self.feature = Some(feature::FeatureInsert::new(rate));
 
         let params = self.params.clone();
         let engine = Engine::new(
@@ -193,6 +213,13 @@ impl Plugin for Farwire {
             return false;
         }
         self.engine_stop = Some(stop);
+
+        let feature_stop = Arc::new(AtomicBool::new(false));
+        let (shared, config, thread_stop) = (self.shared.clone(), self.params.config.clone(), feature_stop.clone());
+        if std::thread::Builder::new().name("farwire-feature".into()).spawn(move || feature::run_poller(shared, config, thread_stop)).is_err() {
+            nih_error!("farwire: could not start the feature thread");
+        }
+        self.feature_stop = Some(feature_stop);
         true
     }
 
@@ -214,6 +241,9 @@ impl Plugin for Farwire {
             input_thru: self.params.input_thru.value(),
         };
         rt.process(buffer.as_slice(), &info, &self.gains[..n]);
+        if let Some(fx) = self.feature.as_mut() {
+            fx.process(buffer.as_slice(), &self.shared.feature);
+        }
         ProcessStatus::Normal
     }
 }
