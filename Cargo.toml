@@ -3,9 +3,11 @@ resolver = "2"
 members = ["core", "plugin", "xtask"]
 
 # Our copy of nih-plug's egui editor crate, with the sRGB framebuffer made optional
-# (see vendor/nih_plug_egui and plugin/src/gl_probe.rs).
+# (see vendor/nih_plug_egui and plugin/src/gl_probe.rs), and of nih-plug itself, with two
+# fixes to its CLAP state loading (see vendor/nih_plug/FARWIRE_PATCHES.md).
 [patch."https://github.com/robbert-vdh/nih-plug.git"]
 nih_plug_egui = { path = "vendor/nih_plug_egui" }
+nih_plug = { path = "vendor/nih_plug" }
 
 [profile.release]
 lto = "thin"

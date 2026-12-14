@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- CLAP: loading a saved state now tells the host to re-read the parameter values,
+  so automation lanes and the host's parameter view no longer go stale after a project
+  or preset loads.
+- CLAP: corrupt or random saved state is refused instead of crashing the host. Before,
+  a bogus length in the state made the plugin try to allocate it and abort.
+- Both fixes are in farwire's copy of nih-plug (`vendor/nih_plug`); clap-validator now
+  passes every state check.
+
 ## 0.1.1
 
 - Typing in the plugin window on Windows: the window now takes keyboard focus when you
