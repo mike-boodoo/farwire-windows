@@ -1,5 +1,5 @@
-# Builds farwire.vst3 and farwire.clap for macOS (universal: Intel + Apple Silicon),
-# Windows and Linux, plus the relay for each. Push a tag like v0.1.0 to also
+# Builds farwire.vst3 and farwire.clap for Windows and Linux, plus the relay for
+# each. (macOS builds live in a separate repository.) Push a tag like v0.1.0 to also
 # publish a GitHub release with the zips attached.
 name: build
 
@@ -19,9 +19,6 @@ jobs:
           - name: linux-x86_64
             os: ubuntu-24.04
             bundle: bundle
-          - name: macos-universal
-            os: macos-15
-            bundle: bundle-universal
           - name: windows-x86_64
             os: windows-2022
             bundle: bundle
@@ -37,8 +34,6 @@ jobs:
           sudo apt-get install -y libx11-xcb-dev libxcursor-dev libgl1-mesa-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxkbcommon-dev
 
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ runner.os == 'macOS' && 'x86_64-apple-darwin,aarch64-apple-darwin' || '' }}
 
       - uses: Swatinem/rust-cache@v2
 
@@ -49,25 +44,10 @@ jobs:
         shell: bash
         run: cargo xtask ${{ matrix.bundle }} farwire-plugin --release
 
-      - name: Sign (macOS, ad hoc)
-        if: runner.os == 'macOS'
-        run: |
-          codesign --force --deep --sign - target/bundled/farwire.vst3
-          codesign --force --deep --sign - target/bundled/farwire.clap
-
       - name: Build relay
         shell: bash
         run: |
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            cargo build --release -p farwire --bin relay --target aarch64-apple-darwin
-            cargo build --release -p farwire --bin relay --target x86_64-apple-darwin
-            lipo -create -output target/bundled/farwire-relay \
-              target/aarch64-apple-darwin/release/relay target/x86_64-apple-darwin/release/relay
-            cargo build --release -p farwire --bin feature-server --target aarch64-apple-darwin
-            cargo build --release -p farwire --bin feature-server --target x86_64-apple-darwin
-            lipo -create -output target/bundled/farwire-feature-server \
-              target/aarch64-apple-darwin/release/feature-server target/x86_64-apple-darwin/release/feature-server
-          elif [ "$RUNNER_OS" = "Windows" ]; then
+          if [ "$RUNNER_OS" = "Windows" ]; then
             cargo build --release -p farwire --bin relay --bin feature-server
             cp target/release/relay.exe target/bundled/farwire-relay.exe
             cp target/release/feature-server.exe target/bundled/farwire-feature-server.exe
