@@ -240,7 +240,10 @@ fn join_by_code_waits_for_the_host_then_gets_in() {
     let (who, name) = host.shared.snapshot.lock().room.clone().unwrap().knocks[0].clone();
     assert_eq!(name, "Ana");
     host.shared.send(Cmd::Admit(who));
-    tick_until(&mut [&mut host, &mut guest], "Ana is in", |i| i[1].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member));
+    // Her name is published once she's in, so it can lag her admission by a moment.
+    tick_until(&mut [&mut host, &mut guest], "Ana is in, under her name", |i| {
+        i[1].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.members.iter().any(|m| m.is_me && m.name == "Ana"))
+    });
     let members = guest.shared.snapshot.lock().room.clone().unwrap().members;
     assert!(members.iter().any(|m| m.name == "Mike" && m.via == "host"));
     assert!(members.iter().any(|m| m.name == "Ana" && m.via == "let in by host" && m.is_me));
