@@ -1,0 +1,21 @@
+# The reverb as a farwire module: WebAssembly the plugin downloads and runs in place.
+# Build: cargo build --release --target wasm32-unknown-unknown
+# (its own workspace: it only builds for wasm32, never with the plugin)
+[package]
+name = "farwire-module-reverb"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

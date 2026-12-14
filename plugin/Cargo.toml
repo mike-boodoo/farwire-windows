@@ -24,3 +24,4 @@ x11 = { version = "2.21", features = ["xlib", "glx"] }
 
 [dev-dependencies]
 rand = "0.8"
+wat = "1"

@@ -112,6 +112,37 @@ jobs:
           name: farwire-${{ matrix.name }}
           path: farwire-${{ matrix.name }}.zip
 
+  # The reverb as a WebAssembly module (modules/reverb): code the plugin downloads
+  # and runs in place, no reinstall. Built here, checked against the built-in
+  # reverb, and signed and published by the announce job.
+  module:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            modules/reverb -> target
+
+      - name: Build the reverb module
+        run: cargo build --release --target wasm32-unknown-unknown --manifest-path modules/reverb/Cargo.toml
+
+      - name: Test it against the built-in reverb
+        run: cargo test --release -p farwire --test module
+        env:
+          FARWIRE_REVERB_WASM: ${{ github.workspace }}/modules/reverb/target/wasm32-unknown-unknown/release/farwire_module_reverb.wasm
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: farwire-module-reverb
+          path: modules/reverb/target/wasm32-unknown-unknown/release/farwire_module_reverb.wasm
+
   release:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: plugin
@@ -127,31 +158,41 @@ jobs:
           files: farwire-*.zip
 
   # Tells every open farwire plugin about the new build: posts it to the banner that
-  # scrolls across the plugin window, through the feature server.
-  # Runs after all three builds pass, on pushes to main and on release tags.
+  # scrolls across the plugin window, through the feature server. With a signing
+  # key, it also signs and publishes the reverb module, so every plugin playing
+  # `feature=module` swaps to the new code within a second, without a reinstall.
+  # Runs after all builds pass, on pushes to main and on release tags.
   # Needs, in Settings > Secrets and variables > Actions:
   #   variable FARWIRE_FEATURE_SERVER  the server's address, e.g. https://features.example.com:7450
   #   secret   FARWIRE_FEATURE_TOKEN   its write token
   # Optional variables:
   #   FARWIRE_DEPLOY_FEATURE  also swap the effect, e.g. "feature=reverb mix=0.3"
   #   FARWIRE_FEATURE_CA      the server's certificate (PEM text), if it is self-signed
+  # Optional secret:
+  #   FARWIRE_MODULE_SIGNING_KEY  the module signing key (from `feature-server keygen`); its
+  #                               public key must be the one in plugin/src/module_key.rs
   # Without FARWIRE_FEATURE_SERVER the job is skipped.
   announce:
     if: >-
       vars.FARWIRE_FEATURE_SERVER != '' &&
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    needs: plugin
+    needs: [plugin, module]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
         with:
           name: farwire-linux-x86_64
 
+      - uses: actions/download-artifact@v4
+        with:
+          name: farwire-module-reverb
+
       - name: Announce the build in farwire
         env:
           FARWIRE_FEATURE_SERVER: ${{ vars.FARWIRE_FEATURE_SERVER }}
           FARWIRE_FEATURE_TOKEN: ${{ secrets.FARWIRE_FEATURE_TOKEN }}
+          FARWIRE_MODULE_SIGNING_KEY: ${{ secrets.FARWIRE_MODULE_SIGNING_KEY }}
           DEPLOY_FEATURE: ${{ vars.FARWIRE_DEPLOY_FEATURE }}
           FEATURE_CA: ${{ vars.FARWIRE_FEATURE_CA }}
           REF_TYPE: ${{ github.ref_type }}
@@ -178,6 +219,20 @@ jobs:
             what="farwire build $RUN_NUMBER deployed (${SHA:0:7})"
           fi
           subject="$(printf '%s' "$COMMIT_MESSAGE" | head -n 1 | cut -c1-120)"
+          if [ -n "$FARWIRE_MODULE_SIGNING_KEY" ]; then
+            # The run number only grows, so every deploy is a newer module version.
+            if out="$("$fs" publish "$FARWIRE_FEATURE_SERVER" farwire_module_reverb.wasm --name reverb --version "$RUN_NUMBER" 2>&1)"; then
+              echo "$out"
+              what="$what; reverb module v$RUN_NUMBER published"
+            elif printf '%s' "$out" | grep -q ' 409 '; then
+              echo "::warning::$out (a re-run of an already published build?)"
+            else
+              echo "::error::$out"
+              exit 1
+            fi
+          else
+            echo "No FARWIRE_MODULE_SIGNING_KEY secret: the reverb module is not published"
+          fi
           if [ -n "$DEPLOY_FEATURE" ]; then
             # Word splitting is intended: "feature=reverb mix=0.3" is two settings.
             # shellcheck disable=SC2086

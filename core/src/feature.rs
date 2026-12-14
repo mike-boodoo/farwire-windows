@@ -27,6 +27,7 @@
 //! Changes (`POST`/`PUT`) need the server's write token as `Authorization: Bearer
 //! <token>`. A server can also require a read token for `GET`s.
 
+use crate::module::{ModuleBundle, ModuleInfo};
 use crate::reverb::ReverbParams;
 use rustls::pki_types::pem::PemObject;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, ServerName};
@@ -60,15 +61,19 @@ pub enum FeatureKind {
     /// Nothing: the plugin's audio passes through as before.
     None,
     Reverb,
+    /// The signed WebAssembly module the server publishes at `/module`: code that
+    /// changes in place. Plugins without a verified module play dry.
+    Module,
 }
 
 impl FeatureKind {
-    pub const ALL: [FeatureKind; 2] = [FeatureKind::None, FeatureKind::Reverb];
+    pub const ALL: [FeatureKind; 3] = [FeatureKind::None, FeatureKind::Reverb, FeatureKind::Module];
 
     pub fn name(self) -> &'static str {
         match self {
             FeatureKind::None => "none",
             FeatureKind::Reverb => "reverb",
+            FeatureKind::Module => "module",
         }
     }
 
@@ -81,12 +86,14 @@ impl FeatureKind {
         match self {
             FeatureKind::None => 0,
             FeatureKind::Reverb => 1,
+            FeatureKind::Module => 2,
         }
     }
 
     pub fn from_u8(v: u8) -> Self {
         match v {
             1 => FeatureKind::Reverb,
+            2 => FeatureKind::Module,
             _ => FeatureKind::None,
         }
     }
@@ -167,6 +174,7 @@ impl FeatureSpec {
         match self.kind {
             FeatureKind::None => format!("none v{}", self.version),
             FeatureKind::Reverb => format!("reverb (mix {:.2}, room {:.2}, damp {:.2}) v{}", self.mix, self.reverb.room, self.reverb.damp, self.version),
+            FeatureKind::Module => format!("module (mix {:.2}, room {:.2}, damp {:.2}) v{}", self.mix, self.reverb.room, self.reverb.damp, self.version),
         }
     }
 }
@@ -297,10 +305,17 @@ fn client_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
     }
 }
 
-fn exchange(s: &mut (impl Read + Write), req: &[u8]) -> Result<Vec<u8>, String> {
+/// Largest text response a client reads.
+const MAX_TEXT_RESPONSE: u64 = 64 * 1024;
+/// Largest module response a client reads.
+const MAX_MODULE_RESPONSE: u64 = crate::module::MAX_WASM_BYTES as u64 + 64 * 1024;
+/// Largest request body a server reads, except for `POST /module`.
+const MAX_TEXT_BODY: usize = 16 * 1024;
+
+fn exchange(s: &mut (impl Read + Write), req: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     s.write_all(req).and_then(|_| s.flush()).map_err(|e| format!("send failed: {e}"))?;
     let mut resp = Vec::new();
-    match Read::by_ref(s).take(64 * 1024).read_to_end(&mut resp) {
+    match Read::by_ref(s).take(limit).read_to_end(&mut resp) {
         Ok(_) => Ok(resp),
         // A peer that closes without a TLS close_notify, after answering in full.
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof && !resp.is_empty() => Ok(resp),
@@ -329,6 +344,12 @@ fn connect_any(addrs: impl IntoIterator<Item = std::net::SocketAddr>, timeout: D
 
 /// Sends one request to `ep`, at `path` or else at the path in its URL.
 fn request(ep: &Endpoint, path: Option<&str>, method: &str, body: &str, timeout: Duration) -> Result<String, String> {
+    let raw = request_bytes(ep, path, method, body.as_bytes(), timeout, MAX_TEXT_RESPONSE)?;
+    Ok(String::from_utf8_lossy(&raw).into_owned())
+}
+
+/// Like `request`, with a byte body and response, reading at most `limit` bytes.
+fn request_bytes(ep: &Endpoint, path: Option<&str>, method: &str, body: &[u8], timeout: Duration, limit: u64) -> Result<Vec<u8>, String> {
     let t = parse_url(&ep.url)?;
     let path = path.unwrap_or(&t.path);
     let shown = format!("{}:{}", t.host, t.port);
@@ -336,24 +357,26 @@ fn request(ep: &Endpoint, path: Option<&str>, method: &str, body: &str, timeout:
     let _ = tcp.set_read_timeout(Some(timeout));
     let _ = tcp.set_write_timeout(Some(timeout));
     let auth = if ep.token.is_empty() { String::new() } else { format!("Authorization: Bearer {}\r\n", ep.token.trim()) };
-    let req = format!(
-        "{method} {path} HTTP/1.0\r\nHost: {shown}\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+    let mut req = format!(
+        "{method} {path} HTTP/1.0\r\nHost: {shown}\r\n{auth}Content-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    );
+    )
+    .into_bytes();
+    req.extend_from_slice(body);
     let raw = if t.tls {
         let name = ServerName::try_from(t.host.clone()).map_err(|_| format!("bad host name `{}`", t.host))?;
         let conn = ClientConnection::new(client_config(ep.ca_file.as_deref())?, name).map_err(|e| e.to_string())?;
-        exchange(&mut StreamOwned::new(conn, tcp), req.as_bytes())?
+        exchange(&mut StreamOwned::new(conn, tcp), &req, limit)?
     } else {
-        exchange(&mut tcp, req.as_bytes())?
+        exchange(&mut tcp, &req, limit)?
     };
-    let resp = String::from_utf8_lossy(&raw);
-    let (head, body) = resp.split_once("\r\n\r\n").ok_or("malformed response (is it the right scheme, http or https?)")?;
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").ok_or("malformed response (is it the right scheme, http or https?)")?;
+    let (head, body) = (String::from_utf8_lossy(&raw[..split]), &raw[split + 4..]);
     let status = head.lines().next().unwrap_or("");
     if status.split_whitespace().nth(1) != Some("200") {
-        return Err(format!("server said {}: {}", status.trim(), body.trim()));
+        return Err(format!("server said {}: {}", status.trim(), String::from_utf8_lossy(body).trim()));
     }
-    Ok(body.to_string())
+    Ok(body.to_vec())
 }
 
 /// Asks a feature server which feature is active.
@@ -382,6 +405,26 @@ pub fn push_messages(ep: &Endpoint, messages: &[String], timeout: Duration) -> R
     Ok(parse_messages(&request(ep, Some("/messages"), "POST", &messages.join("\n"), timeout)?))
 }
 
+/// What module a server publishes, without downloading it; `None` if it has none.
+pub fn fetch_module_info(ep: &Endpoint, timeout: Duration) -> Result<Option<ModuleInfo>, String> {
+    match request(ep, Some("/module/info"), "GET", "", timeout) {
+        Ok(body) => ModuleInfo::parse(&body).map(Some),
+        Err(e) if e.contains(" 404 ") => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Downloads a server's signed module. Check its signature before running it.
+pub fn fetch_module(ep: &Endpoint, timeout: Duration) -> Result<ModuleBundle, String> {
+    ModuleBundle::decode(&request_bytes(ep, Some("/module"), "GET", &[], timeout, MAX_MODULE_RESPONSE)?)
+}
+
+/// Publishes a signed module. The server refuses versions that aren't newer.
+pub fn publish_module(ep: &Endpoint, bundle: &ModuleBundle, timeout: Duration) -> Result<ModuleInfo, String> {
+    let body = request_bytes(ep, Some("/module"), "POST", &bundle.encode(), timeout, MAX_TEXT_RESPONSE)?;
+    ModuleInfo::parse(&String::from_utf8_lossy(&body))
+}
+
 // ---- server ---------------------------------------------------------------
 
 /// The active feature, shared between a server's connections and its file watcher.
@@ -390,11 +433,56 @@ pub struct FeatureState {
     spec: Arc<Mutex<FeatureSpec>>,
     /// (version, messages)
     messages: Arc<Mutex<(u64, Vec<String>)>>,
+    module: Arc<Mutex<Option<Arc<ModuleBundle>>>>,
+    /// Where the published module is kept across restarts, if anywhere.
+    module_file: Option<PathBuf>,
 }
 
 impl FeatureState {
     pub fn new(initial: FeatureSpec) -> Self {
-        Self { spec: Arc::new(Mutex::new(initial)), messages: Arc::new(Mutex::new((0, Vec::new()))) }
+        Self { spec: Arc::new(Mutex::new(initial)), messages: Arc::new(Mutex::new((0, Vec::new()))), module: Arc::default(), module_file: None }
+    }
+
+    /// Keeps the published module in `path`: loads it now if it's there, and
+    /// rewrites it on every publish.
+    pub fn with_module_file(mut self, path: PathBuf) -> Result<Self, String> {
+        match std::fs::read(&path) {
+            Ok(bytes) => {
+                let bundle = ModuleBundle::decode(&bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+                *self.module.lock().unwrap() = Some(Arc::new(bundle));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+        self.module_file = Some(path);
+        Ok(self)
+    }
+
+    /// The published module, if any.
+    pub fn module(&self) -> Option<Arc<ModuleBundle>> {
+        self.module.lock().unwrap().clone()
+    }
+
+    /// Publishes a module: it must be valid, signed by `trusted` if given, and
+    /// newer than the one published now.
+    pub fn publish_module(&self, bundle: ModuleBundle, trusted: Option<&[u8; 32]>) -> Result<Arc<ModuleBundle>, (u16, String)> {
+        crate::module::check_wasm(&bundle.wasm).map_err(|e| (400, e))?;
+        if let Some(key) = trusted {
+            bundle.verify(key).map_err(|e| (403, e))?;
+        }
+        let mut cur = self.module.lock().unwrap();
+        if let Some(old) = cur.as_ref() {
+            if bundle.version <= old.version {
+                return Err((409, format!("version {} is not newer than the published {} v{}", bundle.version, old.name, old.version)));
+            }
+        }
+        if let Some(path) = &self.module_file {
+            let tmp = path.with_extension("tmp");
+            std::fs::write(&tmp, bundle.encode()).and_then(|_| std::fs::rename(&tmp, path)).map_err(|e| (500, format!("can't save the module: {e}")))?;
+        }
+        let bundle = Arc::new(bundle);
+        *cur = Some(bundle.clone());
+        Ok(bundle)
     }
 
     pub fn messages(&self) -> (u64, Vec<String>) {
@@ -441,12 +529,15 @@ pub struct ServerOptions {
     pub read_token: Option<String>,
     /// Serve https with this configuration; plain http when `None`.
     pub tls: Option<Arc<ServerConfig>>,
+    /// When set, `POST /module` only accepts modules signed by this public key.
+    /// (Plugins check signatures themselves either way; this refuses junk early.)
+    pub module_key: Option<[u8; 32]>,
     pub log: bool,
 }
 
 impl ServerOptions {
     pub fn new(write_token: impl Into<String>) -> Self {
-        Self { write_token: write_token.into(), read_token: None, tls: None, log: false }
+        Self { write_token: write_token.into(), read_token: None, tls: None, module_key: None, log: false }
     }
 }
 
@@ -496,8 +587,13 @@ fn token_matches(given: &str, want: &str) -> bool {
 }
 
 fn respond(s: &mut impl Write, code: &str, body: &str) {
+    respond_bytes(s, code, "text/plain; charset=utf-8", body.as_bytes())
+}
+
+fn respond_bytes(s: &mut impl Write, code: &str, content_type: &str, body: &[u8]) {
     let auth = if code.starts_with("401") { "WWW-Authenticate: Bearer\r\n" } else { "" };
-    let _ = write!(s, "HTTP/1.0 {code}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{auth}Connection: close\r\n\r\n{body}", body.len());
+    let _ = write!(s, "HTTP/1.0 {code}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\n{auth}Connection: close\r\n\r\n", body.len());
+    let _ = s.write_all(body);
     let _ = s.flush();
 }
 
@@ -527,15 +623,18 @@ fn handle(s: &mut (impl Read + Write), state: &FeatureState, opts: &ServerOption
                 }
             }
         }
-        if len > 16 * 1024 {
+        let limit = if path.split('?').next() == Some("/module") { crate::module::MAX_WASM_BYTES + 64 * 1024 } else { MAX_TEXT_BODY };
+        if len > limit {
             drop(r);
             respond(s, "413 Payload Too Large", "too large\n");
             return Ok(());
         }
         let mut body = vec![0u8; len];
         r.read_exact(&mut body)?;
-        (method, path, token, String::from_utf8_lossy(&body).into_owned())
+        (method, path, token, body)
     };
+    let raw = body;
+    let body = String::from_utf8_lossy(&raw).into_owned();
     let path = path.split('?').next().unwrap_or("").to_string();
     let can_write = token_matches(&token, &opts.write_token);
     let can_read = can_write || opts.read_token.as_deref().map_or(true, |t| token_matches(&token, t));
@@ -567,10 +666,42 @@ fn handle(s: &mut (impl Read + Write), state: &FeatureState, opts: &ServerOption
             }
             respond(s, "200 OK", &state.messages_text())
         }
+        ("GET", "/module/info") => match state.module() {
+            Some(m) => respond(s, "200 OK", &m.info_text()),
+            None => respond(s, "404 Not Found", "no module published\n"),
+        },
+        ("GET", "/module") => match state.module() {
+            Some(m) => respond_bytes(s, "200 OK", "application/octet-stream", &m.encode()),
+            None => respond(s, "404 Not Found", "no module published\n"),
+        },
+        ("POST" | "PUT", "/module") => {
+            let published = ModuleBundle::decode(&raw).map_err(|e| (400, e)).and_then(|b| state.publish_module(b, opts.module_key.as_ref()));
+            match published {
+                Ok(m) => {
+                    if opts.log {
+                        println!("module published: {} v{} ({} bytes, blake3 {})", m.name, m.version, m.wasm.len(), &m.hash_hex()[..16]);
+                    }
+                    respond(s, "200 OK", &m.info_text())
+                }
+                Err((code, e)) => {
+                    if opts.log {
+                        println!("refused a module: {e}");
+                    }
+                    let code = match code {
+                        403 => "403 Forbidden",
+                        409 => "409 Conflict",
+                        500 => "500 Internal Server Error",
+                        _ => "400 Bad Request",
+                    };
+                    respond(s, code, &format!("{e}\n"))
+                }
+            }
+        }
         ("GET", "/") => respond(s, "200 OK", &format!(
-            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\nGET  /messages the banner messages, one per line\nPOST /messages replace them (empty body clears)\nChanges need `Authorization: Bearer <write token>`.\n\nnow serving: {}\nmessages: {}\n",
+            "farwire feature server\n\nGET  /feature  the active feature\nPOST /feature  swap it, e.g. body `feature = none` or `feature = reverb\\nmix = 0.5`\nGET  /messages the banner messages, one per line\nPOST /messages replace them (empty body clears)\nGET  /module/info  the published module: name, version, hash, size\nGET  /module  the signed module\nPOST /module  publish a newer signed module (`feature-server publish`)\nChanges need `Authorization: Bearer <write token>`.\n\nnow serving: {}\nmessages: {}\nmodule: {}\n",
             state.get().summary(),
-            state.messages().1.len()
+            state.messages().1.len(),
+            state.module().map_or("none".to_string(), |m| format!("{} v{}", m.name, m.version))
         )),
         _ => respond(s, "404 Not Found", "try GET /feature\n"),
     }

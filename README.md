@@ -17,6 +17,9 @@ relay server it connects through.
 | `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
 | `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
 | `core/src/reverb.rs` | The preloaded reverb. |
+| `core/src/module.rs` | Signed WebAssembly modules: the bundle format, signature checks, and the sandboxed, metered host. |
+| `modules/reverb/` | The reverb as a WebAssembly module (it compiles `core/src/reverb.rs` to wasm). |
+| `plugin/src/module_key.rs` | The public key the plugin trusts to sign modules. |
 | `plugin/src/feature.rs` | The plugin's side: polls the feature server, fades the chosen effect in and out on the audio thread. |
 | `core/src/bin/demo.rs` | Two simulated producers over a local relay, writing WAV files. |
 | `plugin/` | The VST3/CLAP plugin (nih-plug + egui). |
@@ -29,7 +32,8 @@ relay server it connects through.
 | `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
 | `vendor/nih_plug_egui/` | nih-plug's egui editor crate (ISC licence) with the sRGB framebuffer made optional. |
 | `vendor/nih_plug/` | nih-plug itself (ISC licence) with two fixes to CLAP state loading; see its `FARWIRE_PATCHES.md`. |
-| `.github/workflows/build.yml` | CI: tests, builds and packages for all three OSes. |
+| `.github/workflows/build.yml` | CI: tests, builds and packages for all three OSes; builds, signs and publishes the reverb module. |
+| `.github/workflows/feature.yml` | "Switch the effect": turns the reverb off or on in every connected plugin, run by hand. |
 
 ## Building
 
@@ -143,8 +147,52 @@ variables → Actions:
 - secret `FARWIRE_FEATURE_TOKEN`: its write token
 - optional variable `FARWIRE_DEPLOY_FEATURE`: also swap the effect on each deploy, e.g. `feature=reverb mix=0.3`
 - optional variable `FARWIRE_FEATURE_CA`: the server's certificate (PEM text), if it is self-signed
+- optional secret `FARWIRE_MODULE_SIGNING_KEY`: also sign and publish the reverb module (next section)
 
 Without `FARWIRE_FEATURE_SERVER` the job is skipped.
+
+### Modules: code that changes in place
+
+The preloaded reverb is compiled into the plugin, so changing its *code* would
+mean a new download. A **module** isn't: it is WebAssembly the plugin downloads
+from the feature server and runs on the audio thread, so a push to `main` changes
+the DSP in every running plugin, mid-session, without a reinstall.
+
+    feature-server keygen --out farwire-module.key          # once: a signing key pair
+    feature-server publish host:7450 reverb.wasm --name reverb --version 2 --key-file farwire-module.key
+    feature-server push host:7450 feature=module
+
+Within a second each plugin playing `feature = module` downloads v2, checks it,
+and crossfades from v1 to v2 over 50 ms. Its status line says
+`module reverb v2 (signed)`. `feature = none` (or the *Switch the effect*
+workflow) turns it off again.
+
+**Why it is safe to run code from a server:**
+
+- **Signed.** CI signs each module with an ed25519 key, and plugins only run modules signed by the public key built into them (`plugin/src/module_key.rs`, or `FARWIRE_MODULE_PUBLIC_KEY` at build time). Whoever controls the feature server still can't make plugins run their code. The signature covers the name, version and code, so an old module can't be replayed as new, and plugins never go back to a lower version.
+- **Sandboxed.** A module imports nothing: no files, network, clock or system calls. All it can do is compute on the audio buffers it is handed. Its memory is capped at 64 MiB.
+- **Metered.** Modules run in the [wasmi](https://github.com/wasmi-labs/wasmi) interpreter with fuel metering. A module that loops forever or takes too long is stopped after a fixed budget per sample. So is one that traps: the track plays dry, and the status line says `module ... stopped`. An interpreter needs no JIT, so it also runs under macOS's hardened runtime.
+- **Real-time safe.** Downloading, checking, compiling, instantiating and a first test run happen on the poller thread. The audio thread receives a ready module through a lock-free ring, crossfades, and hands the old module back to be freed. A test proves that none of this allocates on the audio thread.
+
+The interpreter costs CPU: the reverb takes about 2.5% of one core at 48 kHz,
+against 0.2% built in. That is fine for one effect per track. A JIT would match
+native speed but can be blocked in hardened DAWs.
+
+**Writing one.** `modules/reverb` is the example. A module exports `memory`,
+`fx_abi_version` (returns 1), `fx_init(sample_rate, max_block)`, `fx_buffer(channel)`,
+`fx_set_param(id, value)` (0 mix, 1 room, 2 damp, 3 width) and `fx_process(frames)`,
+which processes both buffers in place. See `core/src/module.rs` for the details.
+
+    rustup target add wasm32-unknown-unknown
+    cargo build --release --target wasm32-unknown-unknown --manifest-path modules/reverb/Cargo.toml
+
+**In CI.** The `module` job builds `modules/reverb` and checks that it sounds
+like the built-in reverb. The `announce` job then signs it with the
+`FARWIRE_MODULE_SIGNING_KEY` secret and publishes it as version = the run number.
+Set the variable `FARWIRE_DEPLOY_FEATURE` to `feature=module` to also switch
+plugins to it on each deploy. The server keeps the published module in memory;
+give it `--module-file modules.fwm` to keep it across restarts, and
+`--module-key <public key>` to refuse unsigned uploads before they reach plugins.
 
 ## Sessions
 
