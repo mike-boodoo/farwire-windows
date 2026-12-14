@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Modules: code that changes in place.** `feature = module` plays a signed WebAssembly module from the feature server instead of a preloaded effect. A push to `main` builds the reverb as a module (`modules/reverb`), signs it, and publishes it. Every running plugin then crossfades to the new code within a second, without a reinstall. Modules are signed with ed25519 and checked against a key built into the plugin. They are sandboxed (no imports, 64 MiB of memory) and metered (a module that loops or traps is stopped, and the track plays dry). Loading never allocates on the audio thread. New: `feature-server keygen` and `publish`, the `/module` endpoints, `--module-file` and `--module-key`.
 - A **Switch the effect** workflow (Actions tab, run by hand) turns the reverb off or on in every connected plugin, and can post a banner message.
 - Remote features: a feature server picks which *preloaded* effect runs on the plugin's
   output, and can swap it in or out at any moment. The first preloaded effect is a

@@ -73,7 +73,7 @@ fn server_swaps_the_preloaded_reverb_in_and_out_of_running_audio() {
     let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
     let stop = Arc::new(AtomicBool::new(false));
     let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
-    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st, None));
 
     let mut fx = FeatureInsert::new(RATE);
     let mut rt_allocs = 0;
@@ -138,7 +138,7 @@ fn banner_messages_follow_the_server_and_survive_an_outage() {
     let config = Arc::new(RwLock::new(Config { feature_server: addr.clone(), ..Config::default() }));
     let stop = Arc::new(AtomicBool::new(false));
     let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
-    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st, None));
     let wait_for = |want: &[&str]| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while Instant::now() < deadline {
@@ -192,7 +192,7 @@ fn the_plugin_sends_its_token_and_speaks_https() {
     let config = Arc::new(RwLock::new(Config { feature_server: url.clone(), feature_token: "wrong".into(), ..Config::default() }));
     let stop = Arc::new(AtomicBool::new(false));
     let (sh, cf, st) = (shared.clone(), config.clone(), stop.clone());
-    let poller = std::thread::spawn(move || run_poller(sh, cf, st));
+    let poller = std::thread::spawn(move || run_poller(sh, cf, st, None));
     let wait = |what: &str| {
         let deadline = Instant::now() + Duration::from_secs(5);
         while !shared.feature_status.lock().contains(what) && Instant::now() < deadline {

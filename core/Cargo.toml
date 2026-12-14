@@ -18,6 +18,8 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 webpki-roots = "1"
 rustls-pki-types = { version = "1", features = ["std"] }
+wasmi = "2"
 
 [dev-dependencies]
 rand = "0.8"
+wat = "1"

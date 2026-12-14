@@ -8,6 +8,7 @@
 pub mod editor;
 pub mod engine;
 pub mod feature;
+pub mod module_key;
 pub mod gl_probe;
 pub mod identity;
 pub mod rt;
@@ -193,7 +194,19 @@ impl Plugin for Farwire {
         self.rt = Some(RtState::new(self.shared.clone(), to_net, live_rx, rate, max_block));
         self.gains = vec![1.0; max_block];
         // Every preloaded feature is allocated now, so the server can swap them in at any time.
-        self.feature = Some(feature::FeatureInsert::new(rate));
+        // Modules (code from the server) arrive through a ring set up now, too.
+        let loader = match module_key::trusted() {
+            Ok(key) => {
+                let (loader, side) = feature::module_link(key, rate, max_block);
+                self.feature = Some(feature::FeatureInsert::new(rate).with_modules(side));
+                Some(loader)
+            }
+            Err(e) => {
+                nih_error!("farwire: modules are off: {e}");
+                self.feature = Some(feature::FeatureInsert::new(rate));
+                None
+            }
+        };
 
         let params = self.params.clone();
         let engine = Engine::new(
@@ -216,7 +229,7 @@ impl Plugin for Farwire {
 
         let feature_stop = Arc::new(AtomicBool::new(false));
         let (shared, config, thread_stop) = (self.shared.clone(), self.params.config.clone(), feature_stop.clone());
-        if std::thread::Builder::new().name("farwire-feature".into()).spawn(move || feature::run_poller(shared, config, thread_stop)).is_err() {
+        if std::thread::Builder::new().name("farwire-feature".into()).spawn(move || feature::run_poller(shared, config, thread_stop, loader)).is_err() {
             nih_error!("farwire: could not start the feature thread");
         }
         self.feature_stop = Some(feature_stop);

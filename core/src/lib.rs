@@ -7,9 +7,11 @@
 //! * `net`   - length-prefixed TCP frames, the relay and its short-code directory
 //! * `feature` - remote selection of preloaded effects (the feature server and its client)
 //! * `reverb`  - the preloaded reverb
+//! * `module`  - signed WebAssembly modules: plugin code that changes in place
 pub mod audio;
 pub mod crdt;
 pub mod feature;
+pub mod module;
 pub mod net;
 pub mod peer;
 pub mod reverb;

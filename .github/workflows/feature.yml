@@ -1,6 +1,7 @@
 # Switches the effect every connected farwire plugin is playing, from the
 # Actions tab: Actions > "Switch the effect" > Run workflow. Choose "none" to turn
-# the reverb off everywhere, "reverb" to turn it back on.
+# the reverb off everywhere, "reverb" to turn the built-in reverb back on, or
+# "module" to play the signed WebAssembly module the build last published.
 #
 # Uses the same settings as the build's announce job:
 #   variable FARWIRE_FEATURE_SERVER  the server's address, e.g. https://features.example.com:7450
@@ -14,10 +15,10 @@ on:
       feature:
         description: Effect for every connected plugin
         type: choice
-        options: [none, reverb]
+        options: [none, reverb, module]
         default: none
       mix:
-        description: "Reverb mix, 0 to 1 (blank: keep the current one)"
+        description: "Mix, 0 to 1 (blank: keep the current one)"
         required: false
         default: ""
       announce:
