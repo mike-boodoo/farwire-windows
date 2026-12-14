@@ -84,7 +84,12 @@ Then swap:
     feature-server push host:7450 feature=reverb mix=0.5 room=0.9
     curl -X POST -H "Authorization: Bearer $FARWIRE_FEATURE_TOKEN" --data-binary 'feature = none' http://host:7450/feature
 
-or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
+or, from GitHub, open **Actions > Switch the effect > Run workflow** and pick
+`none` to turn the reverb off in every connected plugin (or `reverb` to turn it
+back on). It uses the same `FARWIRE_FEATURE_SERVER` variable and
+`FARWIRE_FEATURE_TOKEN` secret as the deploy announcement below.
+
+Or edit `feature.txt` (lines like `feature = reverb`, `mix = 0.4`). Settings you
 leave out keep their values; unknown features are refused.
 
 - The plugin asks once a second (`GET /feature`). Swaps fade over 50 ms.
