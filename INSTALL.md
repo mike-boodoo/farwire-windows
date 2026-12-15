@@ -21,6 +21,14 @@ For macOS, see [farwire-macos](https://github.com/mike-boodoo/farwire-macos).
 Later runs only rebuild and reinstall, in a minute or two. **Uninstall farwire.cmd** removes
 it. The relay server and command-line tool end up in the `dist` folder.
 
+## Updating
+
+The plugin window shows farwire's version next to its name. When a newer release is out,
+the window says so: click **Update to v…**, then restart your DAW (or remove farwire and add
+it again) to run the new version. On Windows, if farwire is in Program Files, Windows asks
+for administrator permission once. Releases are at
+https://github.com/mike-boodoo/farwire-windows/releases if you'd rather download one.
+
 ## Already-built plug-ins
 
 Each download contains `farwire.vst3`, `farwire.clap`, `farwire-relay`,

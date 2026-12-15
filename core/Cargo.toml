@@ -19,6 +19,7 @@ rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem
 webpki-roots = "1"
 rustls-pki-types = { version = "1", features = ["std"] }
 wasmi = "2"
+ring = "0.17"
 
 [dev-dependencies]
 rand = "0.8"

@@ -51,6 +51,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             return None;
         }
     };
+    crate::update::start();
     let state = Ui {
         params: params.clone(),
         shared,
@@ -115,12 +116,24 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
 
     let messages = st.shared.messages.lock().clone();
     draw_ticker(ui, &messages);
+    let update = crate::update::state();
     ui.horizontal(|ui| {
         ui.heading("farwire");
+        let version = ui.label(RichText::new(format!("v{}", crate::update::VERSION)).weak());
+        match &update {
+            crate::update::State::UpToDate { latest } => {
+                version.on_hover_text(if crate::update::VERSION == latest { "The newest version".to_string() } else { format!("The newest release is v{latest}") });
+            }
+            crate::update::State::Unknown | crate::update::State::Checking => {
+                version.on_hover_text("This build's version");
+            }
+            _ => {}
+        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(format!("You are {}", if snap.me.is_empty() { st.name.as_str() } else { snap.me.as_str() })).weak());
         });
     });
+    draw_update(ui, &update);
     ui.add_space(4.0);
 
     let save_identity = |st: &Ui| {
@@ -829,6 +842,49 @@ const TICKER_SPEED: f32 = 60.0;
 const TICKER_SEPARATOR: &str = "     •     ";
 
 /// The feature server's messages, scrolling right to left like a news ticker.
+/// A newer release, or how installing it went.
+fn draw_update(ui: &mut egui::Ui, state: &crate::update::State) {
+    use crate::update::State;
+    match state {
+        State::Available(r) => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("farwire v{} is out.", r.version)).color(AMBER));
+                if !r.notes.is_empty() {
+                    ui.label(RichText::new(&r.notes).weak());
+                }
+                if ui.button(format!("Update to v{}", r.version)).on_hover_text("Downloads it and replaces the installed plug-in. Your DAW runs it the next time it loads farwire.").clicked() {
+                    crate::update::install();
+                }
+            });
+        }
+        State::Installing(r) => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label(format!("Updating to v{}…", r.version));
+            });
+        }
+        State::Installed { version } => {
+            ui.label(RichText::new(format!("v{version} is installed. Restart your DAW (or remove farwire and add it again) to use it.")).color(GREEN));
+        }
+        State::Failed { why, release } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(why).color(if release.is_some() { RED } else { Color32::GRAY }));
+                if release.is_some() {
+                    if ui.button("Try again").clicked() {
+                        crate::update::install();
+                    }
+                    if let Some(page) = crate::update::releases_page() {
+                        ui.hyperlink_to("Download it yourself", page);
+                    }
+                } else if ui.small_button("Check again").clicked() {
+                    crate::update::check_now();
+                }
+            });
+        }
+        State::Unknown | State::Checking | State::UpToDate { .. } => {}
+    }
+}
+
 fn draw_ticker(ui: &mut egui::Ui, messages: &[String]) {
     if messages.is_empty() {
         return;
