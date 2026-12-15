@@ -110,7 +110,8 @@ impl Default for Farwire {
 /// `FARWIRE_FEATURE_SERVER` (with `FARWIRE_FEATURE_TOKEN`) names the feature server that
 /// picks the preloaded effect.
 /// A session saved in the project always wins.
-fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
+/// Returns true when it sent the instance to join a session.
+fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) -> bool {
     let join = {
         let mut c = config.write();
         if c.relay.is_empty() {
@@ -139,9 +140,11 @@ fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
             None
         }
     };
+    let joining = join.is_some();
     if let Some(join) = join {
         shared.send(shared::Cmd::Join(join));
     }
+    joining
 }
 
 impl Plugin for Farwire {
@@ -186,7 +189,7 @@ impl Plugin for Farwire {
         let rate = buffer_config.sample_rate.round().max(1.0) as u32;
         let max_block = buffer_config.max_buffer_size.max(1) as usize;
         self.gains = vec![1.0; max_block];
-        apply_env_setup(&self.params.config, &self.shared);
+        let joining = apply_env_setup(&self.params.config, &self.shared);
         let params = self.params.clone();
         self.running = host::Running::start(
             self.shared.clone(),
@@ -201,7 +204,7 @@ impl Plugin for Farwire {
             return false;
         }
         if let Some(dev) = devenv::get() {
-            dev.register(&self.shared, &self.params.config);
+            dev.register(&self.shared, &self.params.config, joining);
         }
         true
     }

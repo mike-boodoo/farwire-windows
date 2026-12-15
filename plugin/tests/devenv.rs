@@ -41,8 +41,8 @@ fn a_fresh_instance_lands_in_the_dev_session_with_a_virtual_daw() {
 
     let (a, a_cfg, _a_run) = fresh_instance("Ana", Mode::Send);
     let (b, _b_cfg, _b_run) = fresh_instance("Ana", Mode::ReceiveMidi);
-    dev.register(&a, &a_cfg);
-    dev.register(&b, &_b_cfg);
+    dev.register(&a, &a_cfg, false);
+    dev.register(&b, &_b_cfg, false);
 
     wait("Ana is in the dev session on the local relay, with the virtual DAW", 30, || {
         let snap = a.snapshot.lock();
@@ -68,4 +68,27 @@ fn a_fresh_instance_lands_in_the_dev_session_with_a_virtual_daw() {
     assert!(page.starts_with("HTTP/1.") && page.contains("200"), "the mixer page is served");
     let state = http_get(&dev.url, "/api/state");
     assert!(state.contains("Virtual DAW"), "the mixer shows the virtual DAW: {state}");
+}
+
+/// An instance the project or the environment already pointed somewhere keeps its
+/// session, even on a relay at the dev relay's address (the host tests run theirs
+/// on 127.0.0.1:7447), and even before its join has gone through.
+#[test]
+fn an_instance_with_somewhere_to_be_stays_out_of_the_dev_session() {
+    let dev = farwire_plugin::devenv::get().expect("the dev environment starts");
+
+    let shared = Shared::new();
+    let config = Arc::new(RwLock::new(Config { relay: dev.relay.clone(), display_name: "Cleo".into(), ..Config::default() }));
+    let _run = Running::start(shared.clone(), config.clone(), Box::new(|| Mode::Receive), Identity::generate(), 48_000, 256).expect("network thread");
+    dev.register(&shared, &config, false);
+
+    let joining = Shared::new();
+    let joining_cfg = Arc::new(RwLock::new(Config { display_name: "Dev".into(), ..Config::default() }));
+    let _run2 = Running::start(joining.clone(), joining_cfg.clone(), Box::new(|| Mode::Receive), Identity::generate(), 48_000, 256).expect("network thread");
+    dev.register(&joining, &joining_cfg, true);
+
+    // Long enough for the dev environment to have placed them, were it going to.
+    std::thread::sleep(Duration::from_secs(2));
+    assert!(config.read().room.is_empty(), "the instance with a relay of its own was put in the dev session");
+    assert!(joining_cfg.read().room.is_empty(), "the joining instance was put in the dev session");
 }

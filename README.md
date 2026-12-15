@@ -120,7 +120,8 @@ DAW, shared by every instance in it:
   has farwire on four tracks: a tone it sends, a keyboard it sends, a track that
   plays you, and an instrument your MIDI plays.
 
-An instance whose project has no session goes into "Dev session" on the local relay.
+A fresh instance (no relay or session saved in the project, and no `FARWIRE_JOIN`)
+goes into "Dev session" on the local relay.
 The first one starts it, and the others join. The Virtual DAW joins whatever session
 your instances are in on the local relay. So with nothing else running, you're in a
 session with another DAW that has the same plugin. Send from your DAW and its mixer
@@ -128,8 +129,8 @@ plays you; arm its tone or play its keyboard and you hear it in yours. Click the
 in the window to open the mixer.
 
 A session on another relay is a real meeting, and the Virtual DAW stays out of it
-unless you click **Add the virtual DAW to this session**. A project that already has
-a session keeps it. `FARWIRE_DEV=0` in the DAW's environment turns the development
+unless you click **Add the virtual DAW to this session**. A project that already names a
+relay or a session keeps it, even when that relay is on `127.0.0.1:7447`. `FARWIRE_DEV=0` in the DAW's environment turns the development
 environment off.
 
 **Typing in the window.** Many Windows DAWs (Ableton Live, Cubase, FL Studio) keep

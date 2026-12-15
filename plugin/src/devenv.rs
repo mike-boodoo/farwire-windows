@@ -120,17 +120,19 @@ fn start() -> Result<Arc<DevEnv>, String> {
 }
 
 impl DevEnv {
-    /// Called when a farwire instance starts. One with no session saved in the
-    /// project goes in the dev session.
-    pub fn register(&self, shared: &Arc<Shared>, config: &Arc<RwLock<Config>>) {
+    /// Called when a farwire instance starts. A fresh one (no relay and no session in
+    /// the project, and `joining` false: nothing like `FARWIRE_JOIN` sent it anywhere)
+    /// goes in the dev session. Any other keeps the session it was given, even on a
+    /// relay at the dev relay's address.
+    pub fn register(&self, shared: &Arc<Shared>, config: &Arc<RwLock<Config>>, joining: bool) {
         let mut list = self.instances.lock();
         list.retain(|i| i.shared.strong_count() > 0);
         if list.iter().any(|i| i.shared.ptr_eq(&Arc::downgrade(shared))) {
             return; // the DAW activated it again
         }
-        let auto = {
+        let auto = !joining && {
             let c = config.read();
-            c.room.trim().is_empty() && (c.relay.trim().is_empty() || c.relay.trim() == self.relay)
+            c.room.trim().is_empty() && c.relay.trim().is_empty()
         };
         list.push(Instance { shared: Arc::downgrade(shared), config: Arc::downgrade(config), auto, placed: false, started_session: None });
     }
