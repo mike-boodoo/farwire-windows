@@ -16,16 +16,15 @@ use std::sync::Arc;
 /// Samples per message from the audio thread to the network thread.
 pub const CHUNK: usize = 128;
 
+/// The order matters to DAWs: they save and automate the mode as a value from 0 to 1,
+/// spread evenly over the variants. Send stays at 0 and Receive at 1, where they were
+/// before the MIDI modes came in between, so older projects and automation keep their mode.
 #[derive(Enum, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mode {
     /// Record this track into your own shared channel.
     #[id = "send"]
     #[name = "Send"]
     Send,
-    /// Play someone's shared channel on this track.
-    #[id = "receive"]
-    #[name = "Receive"]
-    Receive,
     /// Stream the MIDI coming into this plugin (a keyboard, a MIDI track) into your own
     /// shared MIDI channel while Record is on.
     #[id = "send-midi"]
@@ -36,6 +35,10 @@ pub enum Mode {
     #[id = "receive-midi"]
     #[name = "Receive MIDI"]
     ReceiveMidi,
+    /// Play someone's shared channel on this track.
+    #[id = "receive"]
+    #[name = "Receive"]
+    Receive,
 }
 
 impl Mode {
