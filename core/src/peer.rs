@@ -3,6 +3,7 @@
 
 use crate::audio;
 use crate::crdt::{Actor, Body, FxKind, Identity, Op, OpId, Outcome, Session, SignedOp};
+use crate::midi::{self, MidiEvent};
 use crate::room::{self, Door, Invite, RoomId, RoomKey, Secret, WelcomeBody};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -28,6 +29,11 @@ pub enum Frame {
     /// Directory: which room is this short code? Answered with `Resolved`.
     Lookup { code: String },
     Resolved { room: Option<RoomId> },
+    /// Live MIDI while a take on a MIDI channel is being recorded. `first` is the index
+    /// of the first event in the take, so repeats are recognised. Sent sealed, not kept.
+    Midi { take: OpId, first: u64, events: Vec<MidiEvent> },
+    /// The complete event list of a finished MIDI take, identified by its hash.
+    MidiBlob { hash: [u8; 32], events: Vec<MidiEvent> },
 }
 
 pub struct TakeAudio {
@@ -37,9 +43,18 @@ pub struct TakeAudio {
     pub lossless: bool,
 }
 
+/// A MIDI take's events: the live copy while it records, the published list once it ends.
+pub struct TakeMidi {
+    pub channel: OpId,
+    pub events: Vec<MidiEvent>,
+    /// False while this is only the live-stream copy.
+    pub lossless: bool,
+}
+
 struct Recording {
     channel: OpId,
     take: OpId,
+    midi: bool,
 }
 
 /// Where this peer stands in its room.
@@ -73,12 +88,15 @@ pub struct Peer {
     pub session: Session,
     pub outbox: Vec<Frame>,
     pub takes: HashMap<OpId, TakeAudio>,
-    /// Bumped whenever a take's audio becomes lossless.
+    /// Takes on MIDI channels.
+    pub midi_takes: HashMap<OpId, TakeMidi>,
+    /// Bumped whenever a take's audio or MIDI becomes lossless.
     pub blob_version: u64,
     /// Every op and blob this peer authored, to resend after a reconnect.
     authored: Vec<Frame>,
     recording: Option<Recording>,
     stray_blobs: Vec<([u8; 32], Vec<f32>)>,
+    stray_midi: Vec<([u8; 32], Vec<MidiEvent>)>,
     pub room: Option<RoomCtx>,
     /// People knocking on a room this peer hosts: actor -> name they gave.
     pub knocks: BTreeMap<Actor, String>,
@@ -101,10 +119,12 @@ impl Peer {
             session: Session::new(),
             outbox: Vec::new(),
             takes: HashMap::new(),
+            midi_takes: HashMap::new(),
             blob_version: 0,
             authored: Vec::new(),
             recording: None,
             stray_blobs: Vec::new(),
+            stray_midi: Vec::new(),
             room: None,
             knocks: BTreeMap::new(),
             denied: BTreeSet::new(),
@@ -268,8 +288,22 @@ impl Peer {
         self.local(Body::SetProfile { name: name.into() })
     }
 
+    /// Panics if this peer can't make changes yet (in a room it hasn't joined); see `try_create_channel`.
     pub fn create_channel(&mut self, name: &str) -> OpId {
-        self.local(Body::CreateChannel { name: name.into() }).expect("creating a channel is always allowed")
+        self.try_create_channel(name, false).expect("creating a channel is allowed once in the session")
+    }
+
+    /// A new channel owned by this peer: an audio one, or a MIDI one. Fails while this
+    /// peer isn't a member of its room yet.
+    pub fn try_create_channel(&mut self, name: &str, midi: bool) -> Result<OpId, &'static str> {
+        let name = name.into();
+        self.local(if midi { Body::CreateMidiChannel { name } } else { Body::CreateChannel { name } })
+    }
+
+    /// A channel that carries MIDI. Peers that predate MIDI channels don't see it.
+    /// Panics like `create_channel`.
+    pub fn create_midi_channel(&mut self, name: &str) -> OpId {
+        self.try_create_channel(name, true).expect("creating a channel is allowed once in the session")
     }
 
     pub fn rename_channel(&mut self, channel: OpId, name: &str) -> Result<OpId, &'static str> {
@@ -281,10 +315,66 @@ impl Peer {
         if self.recording.is_some() {
             return Err("already recording");
         }
+        let midi = self.session.channels.get(&channel).map_or(false, |c| c.midi);
         let take = self.local(Body::StartTake { channel, start_sample, sample_rate })?;
-        self.takes.insert(take, TakeAudio { channel, samples: Vec::new(), lossless: true });
-        self.recording = Some(Recording { channel, take });
+        if midi {
+            self.midi_takes.insert(take, TakeMidi { channel, events: Vec::new(), lossless: true });
+        } else {
+            self.takes.insert(take, TakeAudio { channel, samples: Vec::new(), lossless: true });
+        }
+        self.recording = Some(Recording { channel, take, midi });
         Ok(take)
+    }
+
+    /// True while recording on a MIDI channel.
+    pub fn recording_midi(&self) -> bool {
+        self.recording.as_ref().map_or(false, |r| r.midi)
+    }
+
+    /// Feed played MIDI (positions from the take's start, in order): kept locally and
+    /// streamed live to everyone else. Anything but channel voice messages is dropped.
+    pub fn push_midi(&mut self, events: &[MidiEvent]) -> Result<(), &'static str> {
+        let rec = self.recording.as_ref().filter(|r| r.midi).ok_or("not recording MIDI")?;
+        let take = rec.take;
+        let buf = self.midi_takes.get_mut(&take).expect("recording take exists");
+        let first = buf.events.len() as u64;
+        let mut last = buf.events.last().map_or(0, |e| e.at);
+        let mut fresh = Vec::with_capacity(events.len());
+        for e in events {
+            if buf.events.len() + fresh.len() >= midi::MAX_TAKE_EVENTS {
+                break;
+            }
+            if midi::is_voice(&e.data) {
+                // Never let time run backwards inside a take.
+                last = last.max(e.at);
+                fresh.push(MidiEvent { at: last, data: midi::normalized(e.data) });
+            }
+        }
+        if fresh.is_empty() {
+            return Ok(());
+        }
+        buf.events.extend_from_slice(&fresh);
+        let frame = self.wire(Frame::Midi { take, first, events: fresh }, false);
+        self.outbox.push(frame);
+        Ok(())
+    }
+
+    /// Stops recording on a MIDI channel: publishes the take's length and hash, and
+    /// ships the complete event list. `len_samples` is how long the take ran.
+    pub fn end_midi_take(&mut self, len_samples: u64) -> Result<OpId, &'static str> {
+        if !self.recording_midi() {
+            return Err("not recording MIDI");
+        }
+        let rec = self.recording.take().expect("checked above");
+        let events = self.midi_takes[&rec.take].events.clone();
+        let len = len_samples.max(events.last().map_or(0, |e| e.at + 1));
+        let hash = midi::hash_events(&events);
+        self.local(Body::EndTake { channel: rec.channel, take: rec.take, len_samples: len, hash })?;
+        let blob = self.wire(Frame::MidiBlob { hash, events }, true);
+        self.authored.push(blob.clone());
+        self.outbox.push(blob);
+        self.blob_version += 1;
+        Ok(rec.take)
     }
 
     /// Feed captured audio: kept at full quality locally, streamed compressed to everyone else.
@@ -300,7 +390,11 @@ impl Peer {
     }
 
     /// Stops recording, publishes the take's hash, and ships the lossless audio.
+    /// On a MIDI channel this is `end_midi_take` with the length taken from the last event.
     pub fn end_take(&mut self) -> Result<OpId, &'static str> {
+        if self.recording_midi() {
+            return self.end_midi_take(0);
+        }
         let rec = self.recording.take().ok_or("not recording")?;
         let pcm = self.takes[&rec.take].samples.clone();
         let hash = audio::hash_pcm(&pcm);
@@ -339,7 +433,10 @@ impl Peer {
                 match room.key {
                     Some(key) => {
                         if let Some(inner) = room::open(&key, &nonce, &ct).and_then(|pt| bincode::deserialize::<Frame>(&pt).ok()) {
-                            if matches!(inner, Frame::Op(_) | Frame::Audio { .. } | Frame::Blob { .. }) {
+                            if matches!(
+                                inner,
+                                Frame::Op(_) | Frame::Audio { .. } | Frame::Blob { .. } | Frame::Midi { .. } | Frame::MidiBlob { .. }
+                            ) {
                                 self.handle_plain(inner);
                             }
                         }
@@ -432,6 +529,33 @@ impl Peer {
                     self.stray_blobs.push((hash, pcm));
                 }
             }
+            Frame::Midi { take, first, events } => {
+                // Like live audio: unsigned, never overwrites the published list, and only
+                // for takes the session knows are on a MIDI channel.
+                let Some(channel) = self.channel_of_take(&take) else { return };
+                if !self.session.channels[&channel].midi || !midi::is_well_formed(&events) {
+                    return;
+                }
+                let buf = self.midi_takes.entry(take).or_insert(TakeMidi { channel, events: Vec::new(), lossless: false });
+                if buf.lossless {
+                    return;
+                }
+                let have = buf.events.len() as u64;
+                if first > have {
+                    // Some went missing (a reconnect): keep going with what arrives.
+                } else if first + events.len() as u64 <= have {
+                    return; // already have all of these
+                }
+                let skip = have.saturating_sub(first) as usize;
+                let room = midi::MAX_TAKE_EVENTS.saturating_sub(buf.events.len());
+                let last = buf.events.last().map_or(0, |e| e.at);
+                buf.events.extend(events[skip..].iter().take(room).map(|e| MidiEvent { at: e.at.max(last), data: e.data }));
+            }
+            Frame::MidiBlob { hash, events } => {
+                if midi::is_well_formed(&events) && midi::hash_events(&events) == hash && !self.stray_midi.iter().any(|(h, _)| *h == hash) {
+                    self.stray_midi.push((hash, events));
+                }
+            }
             _ => {}
         }
         self.adopt_blobs();
@@ -448,6 +572,7 @@ impl Peer {
     /// Swaps a live-stream copy for the lossless audio once both the blob and
     /// the owner's signed hash for it have arrived (in either order).
     fn adopt_blobs(&mut self) {
+        self.adopt_midi();
         if self.stray_blobs.is_empty() {
             return;
         }
@@ -468,6 +593,31 @@ impl Peer {
                     }
                 }
                 None => self.stray_blobs.push((hash, pcm)),
+            }
+        }
+    }
+
+    /// The MIDI version of `adopt_blobs`.
+    fn adopt_midi(&mut self) {
+        if self.stray_midi.is_empty() {
+            return;
+        }
+        for (hash, events) in std::mem::take(&mut self.stray_midi) {
+            let found = self.session.channels.iter().filter(|(_, ch)| ch.midi).find_map(|(cid, ch)| {
+                ch.takes
+                    .iter()
+                    .find(|(_, t)| t.end.map_or(false, |(_, h)| h == hash))
+                    .map(|(tid, _)| (*cid, *tid))
+            });
+            match found {
+                Some((channel, take)) => {
+                    let already = self.midi_takes.get(&take).map_or(false, |t| t.lossless && t.events == events);
+                    if !already {
+                        self.midi_takes.insert(take, TakeMidi { channel, events, lossless: true });
+                        self.blob_version += 1;
+                    }
+                }
+                None => self.stray_midi.push((hash, events)),
             }
         }
     }

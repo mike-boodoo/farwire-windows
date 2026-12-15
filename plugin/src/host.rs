@@ -8,7 +8,7 @@ use crate::engine::{Engine, EngineIo};
 use crate::feature::{self, FeatureInsert};
 use crate::module_key;
 use crate::rt::{self, BlockInfo, RtState};
-use crate::shared::{Config, Mode, Shared};
+use crate::shared::{Config, MidiBuf, MidiMsg, Mode, Shared};
 use farwire::crdt::Identity;
 use parking_lot::RwLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,7 +42,8 @@ impl Running {
         let (to_net_size, live_size) = rt::ring_sizes(rate);
         let (to_net, from_rt) = rtrb::RingBuffer::new(to_net_size);
         let (live_tx, live_rx) = rtrb::RingBuffer::new(live_size);
-        let rt = RtState::new(shared.clone(), to_net, live_rx, rate, max_block);
+        let (live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(rt::LIVE_MIDI_RING);
+        let rt = RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, rate, max_block);
 
         // Every preloaded feature is allocated now, so the server can swap them in at any time.
         // Modules (code from the server) arrive through a ring set up now, too.
@@ -57,7 +58,7 @@ impl Running {
             }
         };
 
-        let engine = Engine::new(shared.clone(), config.clone(), mode, EngineIo { from_rt, live: live_tx }, rate, identity);
+        let engine = Engine::new(shared.clone(), config.clone(), mode, EngineIo { from_rt, live: live_tx, live_midi: live_midi_tx }, rate, identity);
         let engine_stop = Arc::new(AtomicBool::new(false));
         let thread_stop = engine_stop.clone();
         std::thread::Builder::new().name("farwire-net".into()).spawn(move || engine.run(thread_stop)).ok()?;
@@ -81,10 +82,17 @@ impl Running {
 
     /// Runs one block, in place. Audio thread: never allocates or locks.
     /// `gains` is the monitor gain per sample, at least as long as the block.
-    pub fn process(&mut self, channels: &mut [&mut [f32]], info: &BlockInfo, gains: &[f32]) {
-        self.rt.process(channels, info, gains);
+    /// `midi_in` is the block's incoming MIDI in time order; the plugin's MIDI output
+    /// for the block is added to `midi_out` (make it with `new_midi_out`).
+    pub fn process(&mut self, channels: &mut [&mut [f32]], info: &BlockInfo, gains: &[f32], midi_in: &[MidiMsg], midi_out: &mut MidiBuf) {
+        self.rt.process(channels, info, gains, midi_in, midi_out);
         self.feature.process(channels, &self.shared.feature);
     }
+}
+
+/// A buffer big enough for one block of the plugin's MIDI output.
+pub fn new_midi_out() -> MidiBuf {
+    MidiBuf::with_capacity(rt::MIDI_OUT_CAPACITY)
 }
 
 impl Drop for Running {

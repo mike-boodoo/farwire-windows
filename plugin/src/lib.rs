@@ -4,7 +4,12 @@
 //! channel; others hear it live and can add effects to it. Put it on a track
 //! in Receive mode to play someone's shared channel: live while they record,
 //! then in time with your DAW's transport once the take is done.
+//!
+//! Send MIDI and Receive MIDI do the same for MIDI: what you play into the plugin
+//! comes out of the plugin on someone else's track, to play their instrument.
 
+pub mod devenv;
+pub mod devserver;
 pub mod editor;
 pub mod engine;
 pub mod feature;
@@ -15,11 +20,12 @@ pub mod identity;
 pub mod rt;
 pub mod shared;
 
+use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
 use nih_plug_egui::EguiState;
 use parking_lot::RwLock;
 use rt::BlockInfo;
-use shared::{Config, Mode, Shared};
+use shared::{Config, MidiBuf, MidiMsg, Mode, Shared};
 use std::sync::Arc;
 
 pub struct Farwire {
@@ -28,6 +34,8 @@ pub struct Farwire {
     /// The audio-thread state and the threads behind it; see `host.rs`.
     running: Option<host::Running>,
     gains: Vec<f32>,
+    midi_in: Vec<MidiMsg>,
+    midi_out: MidiBuf,
 }
 
 #[derive(Params)]
@@ -60,7 +68,7 @@ pub struct FarwireParams {
 impl Default for FarwireParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(480, 680),
+            editor_state: EguiState::from_size(520, 780),
             config: Arc::new(RwLock::new(Config::default())),
             mode: EnumParam::new("Mode", Mode::Send),
             record: BoolParam::new("Record", false),
@@ -85,7 +93,14 @@ impl Default for FarwireParams {
 
 impl Default for Farwire {
     fn default() -> Self {
-        Self { params: Arc::new(FarwireParams::default()), shared: Shared::new(), running: None, gains: Vec::new() }
+        Self {
+            params: Arc::new(FarwireParams::default()),
+            shared: Shared::new(),
+            running: None,
+            gains: Vec::new(),
+            midi_in: Vec::with_capacity(rt::MIDI_OUT_CAPACITY),
+            midi_out: host::new_midi_out(),
+        }
     }
 }
 
@@ -95,7 +110,8 @@ impl Default for Farwire {
 /// `FARWIRE_FEATURE_SERVER` (with `FARWIRE_FEATURE_TOKEN`) names the feature server that
 /// picks the preloaded effect.
 /// A session saved in the project always wins.
-fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
+/// Returns true when it sent the instance to join a session.
+fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) -> bool {
     let join = {
         let mut c = config.write();
         if c.relay.is_empty() {
@@ -124,9 +140,11 @@ fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) {
             None
         }
     };
+    let joining = join.is_some();
     if let Some(join) = join {
         shared.send(shared::Cmd::Join(join));
     }
+    joining
 }
 
 impl Plugin for Farwire {
@@ -149,6 +167,9 @@ impl Plugin for Farwire {
         },
     ];
 
+    // Controllers (sustain, mod wheel) and pitch bend travel too, not only notes.
+    const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
+    const MIDI_OUTPUT: MidiConfig = MidiConfig::MidiCCs;
     const SAMPLE_ACCURATE_AUTOMATION: bool = false;
 
     type SysExMessage = ();
@@ -168,7 +189,7 @@ impl Plugin for Farwire {
         let rate = buffer_config.sample_rate.round().max(1.0) as u32;
         let max_block = buffer_config.max_buffer_size.max(1) as usize;
         self.gains = vec![1.0; max_block];
-        apply_env_setup(&self.params.config, &self.shared);
+        let joining = apply_env_setup(&self.params.config, &self.shared);
         let params = self.params.clone();
         self.running = host::Running::start(
             self.shared.clone(),
@@ -181,6 +202,9 @@ impl Plugin for Farwire {
         if self.running.is_none() {
             nih_error!("farwire: could not start the network thread");
             return false;
+        }
+        if let Some(dev) = devenv::get() {
+            dev.register(&self.shared, &self.params.config, joining);
         }
         true
     }
@@ -202,7 +226,22 @@ impl Plugin for Farwire {
             jitter_samples: (self.params.jitter_ms.value() as f32 * rate / 1000.0) as usize,
             input_thru: self.params.input_thru.value(),
         };
-        running.process(buffer.as_slice(), &info, &self.gains[..n]);
+        self.midi_in.clear();
+        while let Some(event) = context.next_event() {
+            let time = event.timing().min(n as u32 - 1);
+            if let Some(MidiResult::Basic(data)) = event.as_midi() {
+                if self.midi_in.len() < self.midi_in.capacity() {
+                    self.midi_in.push(MidiMsg { time, data });
+                }
+            }
+        }
+        self.midi_out.clear();
+        running.process(buffer.as_slice(), &info, &self.gains[..n], &self.midi_in, &mut self.midi_out);
+        for m in self.midi_out.as_slice() {
+            if let Ok(event) = NoteEvent::from_midi(m.time.min(n as u32 - 1), &m.data) {
+                context.send_event(event);
+            }
+        }
         ProcessStatus::Normal
     }
 }

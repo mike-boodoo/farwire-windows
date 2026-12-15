@@ -25,5 +25,7 @@ crossbeam = "0.8"
 # type into the window (https://github.com/BillyDM/egui-baseview/issues/20).
 egui-baseview = { git = "https://github.com/BillyDM/egui-baseview.git", rev = "ec70c3fe6b2f070dcacbc22924431edbe24bd1c0", features = ["windows_keyboard_workaround"] }
 parking_lot = "0.12"
+# farwire: Ctrl+V from keys the host passes to the window (see keys.rs).
+copypasta = { version = "0.10", default-features = false, features = ["x11"] }
 # To make the state persistable
 serde = { version = "1.0", features = ["derive"] }

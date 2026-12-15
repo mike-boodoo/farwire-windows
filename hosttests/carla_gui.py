@@ -95,7 +95,7 @@ def shoot(pid, path):
     target = None
     for wid in ids:
         geo = subprocess.run(["xdotool", "getwindowgeometry", wid], capture_output=True, text=True).stdout
-        if "480x680" in geo:
+        if "520x780" in geo:
             target = wid
     cmd = ["import", "-window", target if target else "root", path]
     subprocess.run(cmd, check=False)

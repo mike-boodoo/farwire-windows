@@ -336,22 +336,34 @@ impl<P: Vst3Plugin> IPlugView for WrapperView<P> {
         kNotImplemented
     }
 
+    // farwire: hosts that keep the keyboard to themselves pass keys here; hand them to
+    // the editor, which takes them while a text field has focus.
     unsafe fn on_key_down(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        let character = char::from_u32(key as u32).filter(|c| *c != '\0');
+        if self.editor.lock().on_key(character, key_code, modifiers, true) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn on_key_up(
         &self,
-        _key: vst3_sys::base::char16,
-        _key_code: i16,
-        _modifiers: i16,
+        key: vst3_sys::base::char16,
+        key_code: i16,
+        modifiers: i16,
     ) -> tresult {
-        kNotImplemented
+        let character = char::from_u32(key as u32).filter(|c| *c != '\0');
+        if self.editor.lock().on_key(character, key_code, modifiers, false) {
+            kResultOk
+        } else {
+            kResultFalse
+        }
     }
 
     unsafe fn get_size(&self, size: *mut ViewRect) -> tresult {

@@ -59,16 +59,17 @@ fn instance(relay: &str, rate: u32, mode: Mode, name: &str) -> Instance {
     let (to_net_size, live_size) = ring_sizes(rate);
     let (to_net, from_rt) = rtrb::RingBuffer::new(to_net_size);
     let (live_tx, live_rx) = rtrb::RingBuffer::new(live_size);
+    let (live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(farwire_plugin::rt::LIVE_MIDI_RING);
     let m = mode.clone();
     let engine = Engine::new(
         shared.clone(),
         config.clone(),
         Box::new(move || *m.read()),
-        EngineIo { from_rt, live: live_tx },
+        EngineIo { from_rt, live: live_tx, live_midi: live_midi_tx },
         rate,
         Identity::generate(),
     );
-    Instance { rt: RtState::new(shared.clone(), to_net, live_rx, rate, BLOCK), shared, config, mode, engine, rate }
+    Instance { rt: RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, rate, BLOCK), shared, config, mode, engine, rate }
 }
 
 fn source(n: usize, rate: u32) -> Vec<f32> {
@@ -116,6 +117,7 @@ fn send_and_receive_through_a_relay() {
     });
 
     let gains = vec![1.0f32; BLOCK];
+    let mut mo = farwire_plugin::host::new_midi_out();
     let dry = source(48_000 * 2, 48_000);
     let start_pos = 96_000i64; // A records from 2 s into the song
     let mut b_live = Vec::new();
@@ -129,7 +131,7 @@ fn send_and_receive_through_a_relay() {
         let mut r = block.to_vec();
         let info = BlockInfo { mode: Mode::Send, record: true, playing: true, pos: Some(start_pos + (k * BLOCK) as i64), jitter_samples: 0, input_thru: false };
         let before = allocs();
-        a.rt.process(&mut [&mut l[..], &mut r[..]], &info, &gains[..block.len()]);
+        a.rt.process(&mut [&mut l[..], &mut r[..]], &info, &gains[..block.len()], &[], &mut mo);
         rt_allocs += allocs() - before;
         assert_eq!(l, block, "Send mode passes the track through untouched");
 
@@ -156,7 +158,7 @@ fn send_and_receive_through_a_relay() {
         let mut out_r = vec![0.0f32; bn];
         let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 441, input_thru: false };
         let before = allocs();
-        b.rt.process(&mut [&mut out_l[..], &mut out_r[..]], &info, &gains[..bn]);
+        b.rt.process(&mut [&mut out_l[..], &mut out_r[..]], &info, &gains[..bn], &[], &mut mo);
         rt_allocs += allocs() - before;
         b_live.extend_from_slice(&out_l);
         std::thread::sleep(Duration::from_micros(300));
@@ -166,7 +168,7 @@ fn send_and_receive_through_a_relay() {
     // A stops recording (record param off).
     let mut l = vec![0.0f32; BLOCK];
     let info = BlockInfo { mode: Mode::Send, record: false, playing: true, pos: Some(0), jitter_samples: 0, input_thru: false };
-    a.rt.process(&mut [&mut l[..]], &info, &gains);
+    a.rt.process(&mut [&mut l[..]], &info, &gains, &[], &mut mo);
 
     tick_until(&mut [&mut a, &mut b], "B has the finished take, lossless", |i| {
         let tl = farwire_plugin::engine::timeline_of(&i[1].shared);
@@ -197,7 +199,7 @@ fn send_and_receive_through_a_relay() {
         let mut out = vec![0.0f32; BLOCK];
         let info = BlockInfo { mode: Mode::Receive, record: false, playing: true, pos: Some(pos), jitter_samples: 441, input_thru: false };
         let before = allocs();
-        b.rt.process(&mut [&mut out[..]], &info, &gains);
+        b.rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
         assert_eq!(allocs() - before, 0);
         played.extend(out);
         pos += BLOCK as i64;
@@ -238,7 +240,10 @@ fn join_by_code_waits_for_the_host_then_gets_in() {
     let (who, name) = host.shared.snapshot.lock().room.clone().unwrap().knocks[0].clone();
     assert_eq!(name, "Ana");
     host.shared.send(Cmd::Admit(who));
-    tick_until(&mut [&mut host, &mut guest], "Ana is in", |i| i[1].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member));
+    // Her name is published once she's in, so it can lag her admission by a moment.
+    tick_until(&mut [&mut host, &mut guest], "Ana is in, under her name", |i| {
+        i[1].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.members.iter().any(|m| m.is_me && m.name == "Ana"))
+    });
     let members = guest.shared.snapshot.lock().room.clone().unwrap().members;
     assert!(members.iter().any(|m| m.name == "Mike" && m.via == "host"));
     assert!(members.iter().any(|m| m.name == "Ana" && m.via == "let in by host" && m.is_me));
@@ -260,7 +265,9 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
     let shared = Shared::new();
     let (to_net, _from_rt) = rtrb::RingBuffer::new(64);
     let (mut live_tx, live_rx) = rtrb::RingBuffer::new(48_000);
-    let mut rt = RtState::new(shared.clone(), to_net, live_rx, 48_000, BLOCK);
+    let (_live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(16);
+    let mut rt = RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, 48_000, BLOCK);
+    let mut mo = farwire_plugin::host::new_midi_out();
     shared.live_active.store(true, Ordering::Release);
     for _ in 0..1000 {
         live_tx.push(0.5).unwrap();
@@ -268,7 +275,7 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
     let gains = vec![0.5f32; BLOCK];
     let mut out = vec![0.25f32; BLOCK];
     let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 100, input_thru: true };
-    rt.process(&mut [&mut out[..]], &info, &gains);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6), "0.25 input + 0.5 live * 0.5 gain");
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "catching up after a burst must not underrun");
 
@@ -276,7 +283,7 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
     shared.live_active.store(false, Ordering::Release);
     let mut out = vec![0.0f32; BLOCK];
     let info = BlockInfo { input_thru: false, ..info };
-    rt.process(&mut [&mut out[..]], &info, &gains);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert!(out.iter().all(|s| *s == 0.0));
 }
 
@@ -285,7 +292,9 @@ fn jitter_buffer_waits_then_recovers_from_underrun() {
     let shared = Shared::new();
     let (to_net, _from_rt) = rtrb::RingBuffer::new(64);
     let (mut live_tx, live_rx) = rtrb::RingBuffer::new(48_000);
-    let mut rt = RtState::new(shared.clone(), to_net, live_rx, 48_000, BLOCK);
+    let (_live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(16);
+    let mut rt = RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, 48_000, BLOCK);
+    let mut mo = farwire_plugin::host::new_midi_out();
     shared.live_active.store(true, Ordering::Release);
     let gains = vec![1.0f32; BLOCK];
     let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 1000, input_thru: false };
@@ -294,18 +303,18 @@ fn jitter_buffer_waits_then_recovers_from_underrun() {
         live_tx.push(1.0).unwrap();
     }
     let mut out = vec![0.0f32; BLOCK];
-    rt.process(&mut [&mut out[..]], &info, &gains);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert!(out.iter().all(|s| *s == 0.0), "still priming below the jitter target");
 
     for _ in 0..600 {
         live_tx.push(1.0).unwrap();
     }
-    rt.process(&mut [&mut out[..]], &info, &gains);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert!(out.iter().all(|s| *s == 1.0), "plays once the target is buffered");
 
     // Drain it dry: an underrun is counted and it re-primes.
     for _ in 0..5 {
-        rt.process(&mut [&mut out[..]], &info, &gains);
+        rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     }
     assert!(shared.underruns.load(Ordering::Relaxed) >= 1);
 }
@@ -315,33 +324,35 @@ fn recording_waits_for_the_transport_and_survives_a_full_ring() {
     let shared = Shared::new();
     let (to_net, mut from_rt) = rtrb::RingBuffer::new(4);
     let (_live_tx, live_rx) = rtrb::RingBuffer::new(1024);
-    let mut rt = RtState::new(shared.clone(), to_net, live_rx, 48_000, BLOCK);
+    let (_live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(16);
+    let mut rt = RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, 48_000, BLOCK);
+    let mut mo = farwire_plugin::host::new_midi_out();
     let gains = vec![1.0f32; BLOCK];
     let mut buf = vec![0.1f32; BLOCK];
 
     // Armed but stopped: nothing is recorded.
     let info = BlockInfo { mode: Mode::Send, record: true, playing: false, pos: Some(0), jitter_samples: 0, input_thru: false };
-    rt.process(&mut [&mut buf[..]], &info, &gains);
+    rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut mo);
     assert!(from_rt.pop().is_err());
 
     // Playing: Start then audio, until the tiny ring is full.
     let info = BlockInfo { playing: true, ..info };
     for _ in 0..4 {
-        rt.process(&mut [&mut buf[..]], &info, &gains);
+        rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut mo);
     }
     assert!(shared.dropped.load(Ordering::Relaxed) > 0, "overflow is counted, not fatal");
 
     // Stop while the ring is full: the Stop message is retried until it fits.
     let stopped = BlockInfo { record: false, ..info };
-    rt.process(&mut [&mut buf[..]], &stopped, &gains);
+    rt.process(&mut [&mut buf[..]], &stopped, &gains, &[], &mut mo);
     let mut saw_stop = false;
     for _ in 0..10 {
         while let Ok(msg) = from_rt.pop() {
-            if matches!(msg, farwire_plugin::shared::ToNet::Stop) {
+            if matches!(msg, farwire_plugin::shared::ToNet::Stop { .. }) {
                 saw_stop = true;
             }
         }
-        rt.process(&mut [&mut buf[..]], &stopped, &gains);
+        rt.process(&mut [&mut buf[..]], &stopped, &gains, &[], &mut mo);
     }
     assert!(saw_stop);
     assert!(!shared.recording.load(Ordering::Relaxed));
