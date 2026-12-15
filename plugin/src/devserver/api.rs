@@ -618,6 +618,14 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
 
+    /// Each of these tests runs virtual DAWs in real time. Run side by side on a CI
+    /// machine with a few cores, their audio threads miss deadlines (the virtual driver
+    /// then skips ahead, and the stream really does drop out), so they take turns.
+    fn one_at_a_time() -> parking_lot::MutexGuard<'static, ()> {
+        static REALTIME: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+        REALTIME.lock()
+    }
+
     fn wait(what: &str, secs: u64, mut done: impl FnMut() -> bool) {
         let deadline = Instant::now() + Duration::from_secs(secs);
         while !done() {
@@ -639,6 +647,7 @@ mod tests {
     /// Ben hears live, then plays from his own timeline once the take is done.
     #[test]
     fn two_virtual_daws_share_a_take() {
+        let _turn = one_at_a_time();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || farwire::net::run_relay(listener, None));
@@ -680,7 +689,14 @@ mod tests {
         ben.playing.store(true, Ordering::Relaxed);
         wait("Ben plays the take from his timeline", 5, || peak(&ben) > 0.1);
         first_plugin(&ben, |p| {
-            assert_eq!(p.shared.underruns.load(Ordering::Relaxed), 0);
+            let xruns = |d: &Daw| d.xruns.load(Ordering::Relaxed);
+            assert_eq!(
+                p.shared.underruns.load(Ordering::Relaxed),
+                0,
+                "live dropouts at Ben (virtual drivers that missed deadlines: Ana {}, Ben {})",
+                xruns(&ana),
+                xruns(&ben)
+            );
             assert_eq!(p.shared.snapshot.lock().takes[0].author, "Ana");
         });
         app.remove_daw(ana.id);
@@ -696,6 +712,7 @@ mod tests {
     /// the finished take when Ben runs his transport.
     #[test]
     fn a_keyboard_in_one_daw_plays_the_instrument_in_another() {
+        let _turn = one_at_a_time();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || farwire::net::run_relay(listener, None));
@@ -753,6 +770,7 @@ mod tests {
     /// session ID and code the plugin does.
     #[test]
     fn a_daw_joins_the_session_a_plugin_shows() {
+        let _turn = one_at_a_time();
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let relay = listener.local_addr().unwrap().to_string();
         std::thread::spawn(move || farwire::net::run_relay(listener, None));
