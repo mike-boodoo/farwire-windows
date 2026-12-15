@@ -721,6 +721,9 @@ mod tests {
         wait("Ben's instrument plays A4", 10, || keys_track(&ben, |t| t.sounding() == vec![69] && t.peak[0] > 0.02));
         keys_track(&ana, |t| assert_eq!(t.sounding(), vec![69], "Ana hears her own instrument too"));
         assert!(app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0xF8, 0, 0]]})).is_err(), "clock isn't a key");
+        // Hold it a moment, as a player would: a note only a few milliseconds long in the
+        // take can start and end between two looks at Ben's instrument on a slow machine.
+        std::thread::sleep(Duration::from_millis(500));
         app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0x80, 69, 0]]})).unwrap();
         wait("Ben's A4 is let go", 10, || keys_track(&ben, |t| t.sounding().is_empty()));
 
@@ -790,4 +793,247 @@ mod tests {
         assert!(daw_state(ben.id)["pinned"].is_null());
     }
 
+    // ------------------------------------------------ two computers, one public relay
+
+    fn log(what: &str) {
+        eprintln!("[e2e {:>8.1}s] {what}", e2e_clock().elapsed().as_secs_f32());
+    }
+
+    fn e2e_clock() -> Instant {
+        static START: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+        *START.get_or_init(Instant::now)
+    }
+
+    fn track_of<T>(d: &Daw, track: u32, f: impl FnOnce(&super::super::daw::Track) -> T) -> T {
+        let m = d.mixer.lock();
+        f(m.tracks.iter().find(|t| t.id == track).expect("track"))
+    }
+
+    fn plugin_of<T>(d: &Daw, plugin: u32, f: impl FnOnce(&Plugin) -> T) -> T {
+        let m = d.mixer.lock();
+        f(m.tracks.iter().flat_map(|t| t.plugins.iter()).find(|p| p.id == plugin).expect("plugin"))
+    }
+
+    fn arm(app: &Arc<App>, d: &Daw, plugin: u32, on: bool) {
+        app.route("POST", &["daws", &d.id.to_string(), "plugins", &plugin.to_string()], &json!({ "record": on })).unwrap();
+    }
+
+    /// The relay on a free web host sleeps when nobody uses it; the first request wakes it.
+    fn wake(relay: &str) {
+        log(&format!("waking {relay}"));
+        let deadline = Instant::now() + Duration::from_secs(180);
+        loop {
+            match farwire::net::Client::ping(relay) {
+                Ok(t) => return log(&format!("the relay answers ({} ms)", t.as_millis())),
+                Err(e) => assert!(Instant::now() < deadline, "the relay at {relay} doesn't answer: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(2));
+        }
+    }
+
+    /// Two computers in one session through a relay on the internet, the way two
+    /// producers would use it. CI runs this on two machines at once (Linux hosts,
+    /// Windows or macOS joins) against farwire's public relay, with the same
+    /// `FARWIRE_E2E_RELAY` and `FARWIRE_E2E_CODE` (10 digits) on both and
+    /// `FARWIRE_E2E_ROLE` set to `host` on one and `guest` on the other. Without
+    /// those, there's nothing to do.
+    ///
+    /// The host starts a session and claims the code; the guest joins with the code
+    /// and the host lets it in. Then each sends the other audio, the host plays a
+    /// keyboard, and the guest hears both live, then from the finished takes on its
+    /// own timeline. The guest reports how far it got by renaming its channel, which
+    /// the host sees through the session.
+    #[test]
+    fn two_computers_through_a_public_relay() {
+        let (Ok(relay), Ok(role), Ok(code)) =
+            (std::env::var("FARWIRE_E2E_RELAY"), std::env::var("FARWIRE_E2E_ROLE"), std::env::var("FARWIRE_E2E_CODE"))
+        else {
+            return;
+        };
+        let code = farwire::room::normalize_code(&code).expect("FARWIRE_E2E_CODE should be 10 digits");
+        // How long to wait for the other computer, which may still be building.
+        let minutes: u64 = std::env::var("FARWIRE_E2E_MINUTES").ok().and_then(|m| m.parse().ok()).unwrap_or(40);
+        e2e_clock();
+        wake(&relay);
+        match role.as_str() {
+            "host" => e2e_host(&relay, &code, minutes),
+            "guest" => e2e_guest(&relay, &code, minutes),
+            other => panic!("FARWIRE_E2E_ROLE should be host or guest, not {other}"),
+        }
+    }
+
+    fn e2e_host(relay: &str, code: &str, minutes: u64) {
+        let app = App::new(relay.to_string(), 48_000, 256);
+        let ana = app.add_daw(None, Some("Ana (host)"), None, None);
+        let guitar = ana.add_track("Guitar", Source::Tone { freq: 220.0, level_db: -12.0 });
+        let guitar_p = ana.add_plugin(guitar, Mode::Send).unwrap();
+        let keys = ana.add_track_with("Keys", Source::Silence, true);
+        let keys_p = ana.add_plugin(keys, Mode::SendMidi).unwrap();
+        let back = ana.add_track("From the guest", Source::Silence);
+        ana.add_plugin(back, Mode::Receive).unwrap();
+        app.session_for_all(Some(ana.id), "Two computers (CI)").unwrap();
+        let room_hex = plugin_of(&ana, guitar_p, |p| p.config.read().room.clone());
+        let room_id = farwire::room::parse_room_hex(&room_hex).expect("the session has a room");
+        log(&format!("session {} started", &room_hex[..8]));
+
+        // The code the guest knows, pointing at this session.
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            match farwire::net::Client::register(relay, code, room_id) {
+                Ok(true) => break,
+                Ok(false) => panic!("code {code} is already taken on the relay"),
+                Err(e) => assert!(Instant::now() < deadline, "couldn't claim the code: {e}"),
+            }
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        log(&format!("code {code} claimed; waiting for the guest"));
+
+        let host = plugin_of(&ana, guitar_p, |p| p.shared.clone());
+        let channel_named = |what: &str| host.snapshot.lock().channels.iter().any(|c| !c.mine && c.name.contains(what));
+        let mut admitted = std::collections::HashSet::new();
+        let mut admit = || {
+            let knocks = host.snapshot.lock().room.as_ref().map(|r| r.knocks.clone()).unwrap_or_default();
+            for (actor, name) in knocks {
+                if admitted.insert(actor) {
+                    log(&format!("letting in {name}"));
+                    host.send(Cmd::Admit(actor));
+                }
+            }
+        };
+        wait("the guest knocks and is let in", minutes * 60, || {
+            admit();
+            host.snapshot.lock().room.as_ref().map_or(false, |r| r.members.len() >= 2)
+        });
+        log("the guest is in; recording guitar and keys");
+
+        // Play: guitar into the session, and A4 on the keyboard, on for 600 ms in every second.
+        arm(&app, &ana, guitar_p, true);
+        arm(&app, &ana, keys_p, true);
+        ana.playing.store(true, Ordering::Relaxed);
+        let ana_d = ana.id.to_string();
+        let keys_s = keys.to_string();
+        let mut down = false;
+        let mut next_key = Instant::now();
+        let mut play_keys = |stop: bool| {
+            if stop || Instant::now() >= next_key {
+                let on = !down && !stop;
+                if down || on {
+                    let msg = if on { [0x90, 69, 110] } else { [0x80, 69, 0] };
+                    app.route("POST", &["daws", &ana_d, "tracks", &keys_s], &json!({ "keys": [msg] })).unwrap();
+                }
+                down = on;
+                next_key = Instant::now() + Duration::from_millis(if on { 600 } else { 400 });
+            }
+        };
+        let mut heard_guest = false;
+        wait("the guest hears the guitar and keys live", 180, || {
+            admit();
+            app.follow_channels();
+            play_keys(false);
+            if !heard_guest && track_of(&ana, back, |t| t.peak[0]) > 0.05 {
+                heard_guest = true;
+                log("the host hears the guest's audio live");
+            }
+            channel_named("heard live")
+        });
+        log("the guest heard it live; finishing the takes");
+        wait("the host hears the guest's audio", 30, || {
+            app.follow_channels();
+            play_keys(false);
+            heard_guest |= track_of(&ana, back, |t| t.peak[0]) > 0.05;
+            heard_guest
+        });
+        // A few more seconds, so the takes hold several notes.
+        let more = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < more {
+            play_keys(false);
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        play_keys(true);
+        arm(&app, &ana, guitar_p, false);
+        arm(&app, &ana, keys_p, false);
+        ana.playing.store(false, Ordering::Relaxed);
+        wait("the guest plays the finished takes", 300, || channel_named("played takes"));
+        log("the guest played the takes from its timeline; done");
+        app.remove_daw(ana.id);
+    }
+
+    fn e2e_guest(relay: &str, code: &str, minutes: u64) {
+        // Another computer, another audio setup.
+        let app = App::new(relay.to_string(), 44_100, 128);
+        let ben = app.add_daw(None, Some("Ben (guest)"), None, None);
+        let remote = ben.add_track("Remote", Source::Silence);
+        let remote_p = ben.add_plugin(remote, Mode::Receive).unwrap();
+        let rkeys = ben.add_track_with("Remote keys", Source::Silence, true);
+        let rkeys_p = ben.add_plugin(rkeys, Mode::ReceiveMidi).unwrap();
+        let reply = ben.add_track("Reply", Source::Tone { freq: 330.0, level_db: -12.0 });
+        let reply_p = ben.add_plugin(reply, Mode::Send).unwrap();
+        let plugins = [remote_p, rkeys_p, reply_p];
+
+        log(&format!("looking up code {code}"));
+        wait("the host's code is on the relay", minutes * 60, || {
+            let found = matches!(farwire::net::Client::lookup(relay, code), Ok(Some(_)));
+            if !found {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            found
+        });
+        log("found the session; joining with the code");
+        for p in plugins {
+            plugin_of(&ben, p, |p| p.shared.send(Cmd::Join(code.to_string())));
+        }
+        wait("the host lets the guest in", 300, || {
+            plugins.iter().all(|p| plugin_of(&ben, *p, |p| p.shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member)))
+        });
+        log("in the session; sending audio back");
+        arm(&app, &ben, reply_p, true);
+        ben.playing.store(true, Ordering::Relaxed);
+
+        let (mut tone, mut key) = (false, false);
+        wait("the guest hears the host's guitar and keys live", 180, || {
+            app.follow_channels();
+            if !tone && track_of(&ben, remote, |t| t.peak[0]) > 0.05 {
+                tone = true;
+                log("hearing the host's guitar live");
+            }
+            if !key && track_of(&ben, rkeys, |t| t.sounding() == vec![69]) {
+                key = true;
+                log("hearing the host's A4 live");
+            }
+            tone && key
+        });
+        plugin_of(&ben, reply_p, |p| p.shared.send(Cmd::RenameOwn("Ben: heard live".into())));
+
+        let finished = |p: &Plugin, midi: bool| {
+            let s = p.shared.snapshot.lock();
+            let live = if midi { &p.shared.live_midi_active } else { &p.shared.live_active };
+            !live.load(Ordering::Relaxed) && !s.takes.is_empty() && s.takes.iter().all(|t| t.lossless && !t.live) && (!midi || !s.notes.is_empty())
+        };
+        wait("the guest has the host's finished takes", 300, || {
+            plugin_of(&ben, remote_p, |p| finished(p, false)) && plugin_of(&ben, rkeys_p, |p| finished(p, true))
+        });
+        log("have both finished takes");
+        // Stop, and let what was heard live die away, so only the takes can sound next.
+        ben.playing.store(false, Ordering::Relaxed);
+        wait("the guest's tracks go quiet", 10, || {
+            track_of(&ben, remote, |t| t.peak[0]) < 0.01 && track_of(&ben, rkeys, |t| t.sounding().is_empty())
+        });
+        log("quiet; playing the takes from the timeline");
+        let start = plugin_of(&ben, remote_p, |p| p.shared.snapshot.lock().takes[0].start_secs);
+        let midi_start = plugin_of(&ben, rkeys_p, |p| p.shared.snapshot.lock().takes[0].start_secs);
+        ben.pos.store((start.min(midi_start) * 44_100.0) as i64, Ordering::Relaxed);
+        ben.playing.store(true, Ordering::Relaxed);
+        let (mut tone, mut key) = (false, false);
+        wait("the guest plays the guitar and keys takes", 20, || {
+            tone |= track_of(&ben, remote, |t| t.peak[0]) > 0.05;
+            key |= track_of(&ben, rkeys, |t| t.sounding() == vec![69]);
+            tone && key
+        });
+        plugin_of(&ben, rkeys_p, |p| assert_eq!(p.shared.snapshot.lock().takes[0].author, "Ana (host)"));
+        plugin_of(&ben, reply_p, |p| p.shared.send(Cmd::RenameOwn("Ben: played takes".into())));
+        // Give the rename time to reach the host before leaving.
+        std::thread::sleep(Duration::from_secs(5));
+        log("done");
+        app.remove_daw(ben.id);
+    }
 }
