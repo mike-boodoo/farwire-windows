@@ -18,6 +18,7 @@ pub mod gl_probe;
 pub mod host;
 pub mod identity;
 pub mod rt;
+pub mod settings;
 pub mod shared;
 pub mod synth;
 

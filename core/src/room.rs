@@ -140,9 +140,25 @@ pub struct Invite {
 }
 
 impl Invite {
-    /// `farwire://relay.example.net:7447/<room id>#<secret>`
+    /// `farwire://relay.example.net:7447/<room id>#<secret>`, or `farwires://…` when the
+    /// relay speaks TLS (`tls://relay.example.net`).
     pub fn to_link(&self) -> String {
-        format!("farwire://{}/{}#{}", self.relay, room_hex(&self.room), b32(&self.secret))
+        format!("{}/{}#{}", relay_prefix(&self.relay), room_hex(&self.room), b32(&self.secret))
+    }
+}
+
+/// A link with a short code: `farwire://relay:7447/c/482-913-0571`. People who join
+/// with it knock and wait for the host.
+pub fn code_link(relay: &str, code: &str) -> String {
+    format!("{}/c/{code}", relay_prefix(relay))
+}
+
+/// `farwire://host:port`, or `farwires://host[:port]` for a TLS relay.
+fn relay_prefix(relay: &str) -> String {
+    let relay = relay.trim();
+    match relay.get(..6).filter(|p| p.eq_ignore_ascii_case("tls://")) {
+        Some(_) => format!("farwires://{}", &relay[6..]),
+        None => format!("farwire://{relay}"),
     }
 }
 
@@ -160,13 +176,19 @@ pub fn parse_join(input: &str) -> Result<JoinTarget, &'static str> {
         return Ok(JoinTarget::Code { relay: None, code });
     }
     // Accept a link anywhere in pasted text ("join me: farwire://…").
-    let start = s.find("farwire://").ok_or("paste a farwire:// link or a 10-digit code")?;
+    let lower = s.to_ascii_lowercase();
+    let (start, tls) = match (lower.find("farwire://"), lower.find("farwires://")) {
+        (Some(a), Some(b)) if b < a => (b, true),
+        (Some(a), _) => (a, false),
+        (None, Some(b)) => (b, true),
+        (None, None) => return Err("paste a farwire:// link or a 10-digit code"),
+    };
     let link = s[start..]
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_end_matches(|c: char| matches!(c, ')' | ']' | '>' | '.' | ',' | ';' | '"' | '\''));
-    let rest = &link["farwire://".len()..];
+    let rest = &link[if tls { "farwires://".len() } else { "farwire://".len() }..];
     let (path, fragment) = match rest.split_once('#') {
         Some((p, f)) => (p, Some(f)),
         None => (rest, None),
@@ -175,6 +197,8 @@ pub fn parse_join(input: &str) -> Result<JoinTarget, &'static str> {
     if relay.is_empty() {
         return Err("the link is missing its relay address");
     }
+    let relay = if tls { format!("tls://{relay}") } else { relay.to_string() };
+    let relay = relay.as_str();
     if let Some(code) = tail.strip_prefix("c/") {
         let code = normalize_code(code).ok_or("that code should be 10 digits")?;
         return Ok(JoinTarget::Code { relay: Some(relay.to_string()), code });

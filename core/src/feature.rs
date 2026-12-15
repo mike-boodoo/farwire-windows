@@ -263,7 +263,7 @@ fn parse_url(url: &str) -> Result<Target, String> {
 /// post-quantum key exchange; the alternative (aws-lc-rs) needs CMake and NASM to build
 /// on Windows, which would make the plugin much harder to build there.
 #[allow(deprecated)]
-fn ring() -> Arc<rustls::crypto::CryptoProvider> {
+pub(crate) fn ring() -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::ring::default_provider())
 }
 

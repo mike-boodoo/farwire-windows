@@ -18,3 +18,4 @@ pub mod net;
 pub mod peer;
 pub mod reverb;
 pub mod room;
+pub mod tls;
