@@ -11,10 +11,10 @@
 //! end plays the track's instrument, if it has one.
 
 use farwire::crdt::Identity;
-use crate::synth::Synth;
-use farwire_plugin::host::{new_midi_out, Running};
-use farwire_plugin::rt::BlockInfo;
-use farwire_plugin::shared::{Config, MidiBuf, Mode, Shared};
+use super::synth::Synth;
+use crate::host::{new_midi_out, Running};
+use crate::rt::BlockInfo;
+use crate::shared::{Config, MidiBuf, Mode, Shared};
 use parking_lot::{Mutex, RwLock};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicU8, Ordering};

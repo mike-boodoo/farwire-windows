@@ -110,53 +110,187 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
 
     let messages = st.shared.messages.lock().clone();
     draw_ticker(ui, &messages);
-    ui.heading("farwire");
-    ui.label(RichText::new(format!("You are {}", snap.me)).weak());
+    ui.horizontal(|ui| {
+        ui.heading("farwire");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.label(RichText::new(format!("You are {}", if snap.me.is_empty() { st.name.as_str() } else { snap.me.as_str() })).weak());
+        });
+    });
     ui.add_space(4.0);
 
-    // ---- session: like a meeting app ----
-    egui::Grid::new("you").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
-        ui.label("Relay");
-        ui.horizontal(|ui| {
-            if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447").desired_width(200.0)).changed() {
-                st.seen_relay = st.relay.trim().to_string();
-                params.config.write().relay = st.seen_relay.clone();
-            }
-            if ui.small_button("Paste").on_hover_text("Paste the relay address from the clipboard").clicked() {
-                if let Some(text) = read_clipboard() {
-                    st.relay = text.trim().to_string();
-                    st.seen_relay = st.relay.clone();
-                    params.config.write().relay = st.relay.clone();
+    let save_identity = |st: &Ui| {
+        let mut c = st.params.config.write();
+        c.relay = st.relay.trim().to_string();
+        c.display_name = st.name.trim().to_string();
+    };
+
+    // ---- the meeting: everything about the session at a glance ----
+    card(ui, "Meeting", |ui| match snap.room.clone() {
+        None => {
+            ui.horizontal(|ui| {
+                status_dot(ui, if snap.connected { AMBER } else { Color32::GRAY });
+                ui.label(RichText::new("Not in a session").strong());
+            });
+            ui.label(RichText::new(&snap.status).weak());
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut st.new_room).hint_text("session name").desired_width(220.0));
+                if ui.button("Start a session").clicked() {
+                    save_identity(st);
+                    st.shared.send(Cmd::CreateRoom(st.new_room.trim().to_string()));
                 }
+            });
+            ui.horizontal(|ui| {
+                ui.add(egui::TextEdit::singleline(&mut st.join_input).hint_text("invite link, or a code like 482-913-0571").desired_width(220.0));
+                if ui.button("Join").clicked() {
+                    save_identity(st);
+                    st.shared.send(Cmd::Join(st.join_input.trim().to_string()));
+                }
+                if ui.button("Paste & join").on_hover_text("Copy the invite link or code first, then click here").clicked() {
+                    if let Some(text) = read_clipboard().filter(|t| !t.trim().is_empty()) {
+                        st.join_input = text.trim().to_string();
+                        save_identity(st);
+                        st.shared.send(Cmd::Join(st.join_input.clone()));
+                    }
+                }
+            });
+            ui.label(RichText::new("A link lets you straight in. A code asks the host first.").weak());
+        }
+        Some(room) => {
+            let color = if room.is_member && snap.connected { GREEN } else if snap.connected { AMBER } else { RED };
+            ui.horizontal(|ui| {
+                status_dot(ui, color);
+                ui.label(RichText::new(if room.name.is_empty() { "Untitled session" } else { room.name.as_str() }).size(18.0).strong());
+                ui.label(RichText::new(format!("#{}", room.short_id)).weak().monospace());
+            });
+            egui::Grid::new("meeting").num_columns(2).spacing([10.0, 5.0]).show(ui, |ui| {
+                ui.label(RichText::new("Status").weak());
+                ui.label(&room.status);
+                ui.end_row();
+                ui.label(RichText::new("Relay").weak());
+                let relay = st.params.config.read().relay.clone();
+                let local = crate::devenv::running().map_or(false, |d| d.is_local(&relay));
+                ui.label(RichText::new(if local { format!("{relay} (this computer)") } else { relay }).monospace());
+                ui.end_row();
+                if let Some(link) = &room.invite_link {
+                    ui.label(RichText::new("Invite link").weak());
+                    ui.horizontal(|ui| {
+                        if ui.small_button("Copy").on_hover_text("Anyone with this link joins without asking").clicked() {
+                            ui.ctx().copy_text(link.clone());
+                        }
+                        ui.add(egui::Label::new(RichText::new(link).monospace().size(11.0)).truncate()).on_hover_text(link);
+                    });
+                    ui.end_row();
+                }
+                if let Some(code) = &room.code {
+                    ui.label(RichText::new("Code").weak());
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(code).monospace().strong().size(15.0));
+                        if room.is_host && ui.small_button("Copy").on_hover_text("Copies a short link with the code; people joining with it wait for you to let them in").clicked() {
+                            ui.ctx().copy_text(format!("farwire://{}/c/{code}", st.params.config.read().relay.trim()));
+                        }
+                    });
+                    ui.end_row();
+                }
+                ui.label(RichText::new(format!("People ({})", room.members.len())).weak());
+                ui.vertical(|ui| {
+                    for m in &room.members {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, if m.is_me { GREEN } else { Color32::from_rgb(120, 160, 230) });
+                            ui.label(RichText::new(&m.name).strong());
+                            ui.label(RichText::new(if m.is_me { format!("you · {}", m.via) } else { m.via.to_string() }).weak());
+                            if room.is_host && !m.is_me && ui.small_button("Remove").clicked() {
+                                st.shared.send(Cmd::RemoveMember(m.actor));
+                            }
+                        });
+                    }
+                });
+                ui.end_row();
+                ui.label(RichText::new("Channels").weak());
+                ui.vertical(|ui| {
+                    if snap.channels.is_empty() {
+                        ui.label(RichText::new("none yet").weak());
+                    }
+                    for c in &snap.channels {
+                        ui.horizontal(|ui| {
+                            status_dot(ui, if c.live { RED } else { Color32::GRAY });
+                            ui.label(channel_label(c));
+                        });
+                    }
+                });
+                ui.end_row();
+            });
+            for (actor, name) in &room.knocks {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{name} is waiting to join")).color(AMBER));
+                    if ui.button("Let in").clicked() {
+                        st.shared.send(Cmd::Admit(*actor));
+                    }
+                    if ui.small_button("Deny").clicked() {
+                        st.shared.send(Cmd::Deny(*actor));
+                    }
+                });
             }
-        });
-        ui.end_row();
-        ui.label("Your name");
-        if ui.add(egui::TextEdit::singleline(&mut st.name).hint_text("shown on your takes").desired_width(200.0)).changed() {
-            st.seen_name = st.name.trim().to_string();
-            params.config.write().display_name = st.seen_name.clone();
+            if !room.removed.is_empty() {
+                ui.label(RichText::new(format!("Removed: {}", room.removed.join(", "))).weak());
+            }
+            ui.horizontal(|ui| {
+                if ui.button(if snap.connected { "Reconnect" } else { "Retry now" }).clicked() {
+                    save_identity(st);
+                    st.shared.send(Cmd::Reconnect);
+                }
+                if ui.button("Leave session").clicked() {
+                    st.shared.send(Cmd::Leave);
+                }
+            });
         }
-        ui.end_row();
-        ui.label("Feature server");
-        if ui
-            .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 or https://host (optional)").desired_width(200.0))
-            .on_hover_text("A farwire feature server picks which preloaded effect (e.g. reverb) runs on this track, and can swap it at any time")
-            .changed()
-        {
-            params.config.write().feature_server = st.feature_server.trim().to_string();
-        }
-        ui.end_row();
-        ui.label("Feature token");
-        if ui
-            .add(egui::TextEdit::singleline(&mut st.feature_token).password(true).hint_text("only if the server needs one").desired_width(200.0))
-            .on_hover_text("The token the feature server's owner gave you, if it requires one to read")
-            .changed()
-        {
-            params.config.write().feature_token = st.feature_token.trim().to_string();
-        }
-        ui.end_row();
     });
-    {
+
+    // ---- the development environment: local relay and the virtual mixer ----
+    draw_dev_env(ui, st, &snap);
+
+    egui::CollapsingHeader::new("Connection settings").default_open(false).show(ui, |ui| {
+        egui::Grid::new("you").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Your name");
+            if ui.add(egui::TextEdit::singleline(&mut st.name).hint_text("shown on your takes").desired_width(200.0)).changed() {
+                st.seen_name = st.name.trim().to_string();
+                params.config.write().display_name = st.seen_name.clone();
+            }
+            ui.end_row();
+            ui.label("Relay");
+            ui.horizontal(|ui| {
+                if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447").desired_width(200.0)).changed() {
+                    st.seen_relay = st.relay.trim().to_string();
+                    params.config.write().relay = st.seen_relay.clone();
+                }
+                if ui.small_button("Paste").on_hover_text("Paste the relay address from the clipboard").clicked() {
+                    if let Some(text) = read_clipboard() {
+                        st.relay = text.trim().to_string();
+                        st.seen_relay = st.relay.clone();
+                        params.config.write().relay = st.relay.clone();
+                    }
+                }
+            });
+            ui.end_row();
+            ui.label("Feature server");
+            if ui
+                .add(egui::TextEdit::singleline(&mut st.feature_server).hint_text("host:7450 or https://host (optional)").desired_width(200.0))
+                .on_hover_text("A farwire feature server picks which preloaded effect (e.g. reverb) runs on this track, and can swap it at any time")
+                .changed()
+            {
+                params.config.write().feature_server = st.feature_server.trim().to_string();
+            }
+            ui.end_row();
+            ui.label("Feature token");
+            if ui
+                .add(egui::TextEdit::singleline(&mut st.feature_token).password(true).hint_text("only if the server needs one").desired_width(200.0))
+                .on_hover_text("The token the feature server's owner gave you, if it requires one to read")
+                .changed()
+            {
+                params.config.write().feature_token = st.feature_token.trim().to_string();
+            }
+            ui.end_row();
+        });
         let status = st.shared.feature_status.lock().clone();
         if !status.is_empty() {
             let kind = st.shared.feature.kind();
@@ -166,120 +300,11 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                 ui.label(RichText::new(format!("Feature: {status}")).weak());
             });
         }
-    }
-    let save_identity = |st: &Ui| {
-        let mut c = st.params.config.write();
-        c.relay = st.relay.trim().to_string();
-        c.display_name = st.name.trim().to_string();
-    };
-    ui.add_space(4.0);
+    });
 
-    match snap.room.clone() {
-        None => {
-            ui.group(|ui| {
-                ui.label(RichText::new("Start a session").strong());
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.new_room).hint_text("session name").desired_width(220.0));
-                    if ui.button("Start").clicked() {
-                        save_identity(st);
-                        st.shared.send(Cmd::CreateRoom(st.new_room.trim().to_string()));
-                    }
-                });
-                ui.label(RichText::new("You'll get an invite link and a short code to send.").weak());
-            });
-            ui.group(|ui| {
-                ui.label(RichText::new("Join a session").strong());
-                ui.horizontal(|ui| {
-                    ui.add(egui::TextEdit::singleline(&mut st.join_input).hint_text("a link, or a code like 482-913-0571").desired_width(220.0));
-                    if ui.button("Join").clicked() {
-                        save_identity(st);
-                        st.shared.send(Cmd::Join(st.join_input.trim().to_string()));
-                    }
-                });
-                if ui.button("Paste invite and join").on_hover_text("Copy the invite link or code first, then click here").clicked() {
-                    match read_clipboard() {
-                        Some(text) if !text.trim().is_empty() => {
-                            st.join_input = text.trim().to_string();
-                            save_identity(st);
-                            st.shared.send(Cmd::Join(st.join_input.clone()));
-                        }
-                        _ => {}
-                    }
-                }
-                ui.label(RichText::new("A link lets you straight in. A code asks the host first.").weak());
-            });
-            ui.label(RichText::new(&snap.status).weak());
-        }
-        Some(room) => {
-            ui.group(|ui| {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(&room.name).strong());
-                    ui.label(RichText::new(format!("· {}", room.short_id)).weak());
-                    let color = if room.is_member && snap.connected { GREEN } else if snap.connected { AMBER } else { RED };
-                    status_dot(ui, color);
-                    ui.label(&room.status);
-                });
-                if let Some(link) = &room.invite_link {
-                    ui.horizontal(|ui| {
-                        ui.label("Invite link");
-                        let short = if link.len() > 44 { format!("{}…", &link[..44]) } else { link.clone() };
-                        ui.label(RichText::new(short).monospace().weak());
-                        if ui.small_button("Copy").on_hover_text("Anyone with this link joins without asking").clicked() {
-                            ui.ctx().copy_text(link.clone());
-                        }
-                    });
-                }
-                if let Some(code) = &room.code {
-                    ui.horizontal(|ui| {
-                        ui.label("Code");
-                        ui.label(RichText::new(code).monospace().strong());
-                        if room.is_host && ui.small_button("Copy").on_hover_text("Copies a short link with the code; people joining with it wait for you to let them in").clicked() {
-                            ui.ctx().copy_text(format!("farwire://{}/c/{code}", st.relay.trim()));
-                        }
-                    });
-                }
-                for (actor, name) in &room.knocks {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(format!("{name} is waiting to join")).color(AMBER));
-                        if ui.button("Let in").clicked() {
-                            st.shared.send(Cmd::Admit(*actor));
-                        }
-                        if ui.small_button("Deny").clicked() {
-                            st.shared.send(Cmd::Deny(*actor));
-                        }
-                    });
-                }
-                ui.horizontal_wrapped(|ui| {
-                    ui.label("In the session:");
-                    for m in &room.members {
-                        let label = if m.is_me { format!("{} (you, {})", m.name, m.via) } else { format!("{} ({})", m.name, m.via) };
-                        ui.label(label);
-                        if room.is_host && !m.is_me && ui.small_button("Remove").clicked() {
-                            st.shared.send(Cmd::RemoveMember(m.actor));
-                        }
-                    }
-                });
-                if !room.removed.is_empty() {
-                    ui.label(RichText::new(format!("Removed: {}", room.removed.join(", "))).weak());
-                }
-                ui.horizontal(|ui| {
-                    if ui.button(if snap.connected { "Reconnect" } else { "Retry now" }).clicked() {
-                        save_identity(st);
-                        st.shared.send(Cmd::Reconnect);
-                    }
-                    if ui.button("Leave session").clicked() {
-                        st.shared.send(Cmd::Leave);
-                    }
-                    ui.label(RichText::new(&snap.status).weak());
-                });
-            });
-            if !room.is_member {
-                return;
-            }
-        }
-    }
-    if snap.room.is_none() {
-        return;
+    match &snap.room {
+        Some(room) if room.is_member => {}
+        _ => return,
     }
     ui.separator();
 
@@ -519,6 +544,81 @@ fn channel_label(c: &crate::shared::ChannelView) -> String {
 
 /// Reads text from the system clipboard. Clicking a button works even in DAWs that
 /// keep the keyboard to themselves, so pasting never depends on typing.
+/// A titled box, full width.
+fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
+    egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title.to_uppercase()).small().strong().color(Color32::from_rgb(150, 160, 180)));
+        ui.add_space(2.0);
+        body(ui);
+    });
+    ui.add_space(6.0);
+}
+
+fn draw_dev_env(ui: &mut egui::Ui, st: &mut Ui, snap: &crate::shared::Snapshot) {
+    card(ui, "Development environment", |ui| {
+        let Some(dev) = crate::devenv::running() else {
+            ui.horizontal(|ui| {
+                status_dot(ui, Color32::GRAY);
+                ui.label(if crate::devenv::enabled() { "Starting…" } else { "Off (FARWIRE_DEV=0)" });
+            });
+            return;
+        };
+        ui.horizontal(|ui| {
+            status_dot(ui, GREEN);
+            ui.label("Running on this computer");
+            ui.label(RichText::new(format!("relay {}", dev.relay)).weak().monospace());
+        });
+        ui.horizontal(|ui| {
+            ui.label("Virtual mixer:");
+            let link = ui
+                .add(egui::Label::new(RichText::new(&dev.url).monospace().size(14.0).underline().color(Color32::from_rgb(110, 170, 255))).sense(egui::Sense::click()))
+                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                .on_hover_text("Open the virtual mixer in your browser");
+            if link.clicked() {
+                let url = dev.url.clone();
+                std::thread::spawn(move || crate::devserver::open_window(&url));
+            }
+            if ui.small_button("Copy").clicked() {
+                ui.ctx().copy_text(dev.url.clone());
+            }
+        });
+        let room = snap.room.as_ref().filter(|r| r.is_member);
+        let relay = st.params.config.read().relay.clone();
+        let local = dev.is_local(&relay);
+        match (dev.virtual_daw(), room) {
+            (Some(daw), Some(room)) if dev.virtual_daw_link().is_some() && room.invite_link.as_deref() == dev.virtual_daw_link().as_deref() => {
+                let tracks: Vec<String> = daw.mixer.lock().tracks.iter().map(|t| t.name.clone()).collect();
+                let joined = room.members.iter().any(|m| m.name == daw.person);
+                ui.horizontal(|ui| {
+                    status_dot(ui, if joined { GREEN } else { AMBER });
+                    ui.label(if joined {
+                        format!("{} is in this session with {}", daw.name.lock(), daw.person)
+                    } else {
+                        format!("{} is joining this session…", daw.name.lock())
+                    });
+                });
+                ui.label(RichText::new(format!("Its tracks: {}", tracks.join(" · "))).weak());
+                ui.label(RichText::new("Send from here and its mixer plays you; send from its mixer and you hear it here.").weak());
+            }
+            (_, Some(room)) if !local => {
+                ui.label(RichText::new("This session is on another relay, so the virtual DAW stays out of it.").weak());
+                if let Some(link) = room.invite_link.clone() {
+                    if ui.button("Add the virtual DAW to this session").clicked() {
+                        dev.invite_virtual_daw(&link);
+                    }
+                }
+            }
+            (_, Some(room)) if room.invite_link.is_none() => {
+                ui.label(RichText::new("The virtual DAW needs the invite link to join; you joined with a code.").weak());
+            }
+            _ => {
+                ui.label(RichText::new("The virtual DAW joins as soon as you're in a session.").weak());
+            }
+        }
+    });
+}
+
 fn read_clipboard() -> Option<String> {
     use copypasta::ClipboardProvider;
     copypasta::ClipboardContext::new().ok()?.get_contents().ok()

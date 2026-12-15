@@ -17,9 +17,9 @@
 //! MODE is send, receive, send-midi or receive-midi. `keys` is MIDI played on the
 //! track's keyboard; it goes through the track's inserts like any MIDI input.
 
-use crate::daw::{Daw, Plugin, Source};
+use super::daw::{Daw, Plugin, Source};
 use farwire::crdt::{Actor, FxKind, OpId};
-use farwire_plugin::shared::{Cmd, Mode, Snapshot};
+use crate::shared::{Cmd, Mode, Snapshot};
 use parking_lot::Mutex;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -32,6 +32,9 @@ pub struct App {
     pub default_rate: u32,
     pub default_block: usize,
     next_daw: Mutex<u32>,
+    /// Shown at the top of the page: which real DAW this mixer is linked with, when
+    /// the plugin runs it (`devenv.rs`).
+    pub linked: Mutex<String>,
 }
 
 const PEOPLE: &[&str] = &["Ana", "Ben", "Cleo", "Dev", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lou"];
@@ -47,7 +50,7 @@ fn missing(what: &str) -> (u16, String) {
 
 impl App {
     pub fn new(relay: String, default_rate: u32, default_block: usize) -> Arc<App> {
-        Arc::new(App { daws: Mutex::new(Vec::new()), relay, default_rate, default_block, next_daw: Mutex::new(1) })
+        Arc::new(App { daws: Mutex::new(Vec::new()), relay, default_rate, default_block, next_daw: Mutex::new(1), linked: Mutex::new(String::new()) })
     }
 
     pub fn daw(&self, id: u32) -> Option<Arc<Daw>> {
@@ -107,7 +110,7 @@ impl App {
 
     pub fn state(&self) -> Value {
         let daws: Vec<Value> = self.daws.lock().iter().map(|d| daw_json(d)).collect();
-        json!({ "relay": self.relay, "daws": daws })
+        json!({ "relay": self.relay, "daws": daws, "linked": *self.linked.lock() })
     }
 
     // ---------------------------------------------------------------- routes
@@ -536,7 +539,7 @@ fn plugin_json(p: &Plugin) -> Value {
 }
 
 fn snapshot_json(s: &Snapshot) -> Value {
-    let channel = |c: &farwire_plugin::shared::ChannelView| json!({"id": op_str(&c.id), "name": c.name, "owner": c.owner, "mine": c.mine, "takes": c.takes, "live": c.live, "midi": c.midi});
+    let channel = |c: &crate::shared::ChannelView| json!({"id": op_str(&c.id), "name": c.name, "owner": c.owner, "mine": c.mine, "takes": c.takes, "live": c.live, "midi": c.midi});
     let fx_kind = |k: FxKind| match k {
         FxKind::Gain => "gain",
         FxKind::LowPass => "lowpass",
@@ -640,7 +643,7 @@ mod tests {
         app.remove_daw(ben.id);
     }
 
-    fn keys_track<T>(d: &Daw, f: impl FnOnce(&crate::daw::Track) -> T) -> T {
+    fn keys_track<T>(d: &Daw, f: impl FnOnce(&super::super::daw::Track) -> T) -> T {
         let m = d.mixer.lock();
         f(m.tracks.iter().find(|t| t.instrument).expect("starter DAWs have a keys track"))
     }

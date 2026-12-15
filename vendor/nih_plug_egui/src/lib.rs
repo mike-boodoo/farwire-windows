@@ -21,6 +21,7 @@ compile_error!("There's currently no software rendering support for egui");
 pub use egui_baseview::egui;
 
 mod editor;
+mod keys;
 pub mod resizable_window;
 pub mod widgets;
 
@@ -78,6 +79,7 @@ where
         scaling_factor: AtomicCell::new(None),
         #[cfg(not(target_os = "macos"))]
         scaling_factor: AtomicCell::new(Some(1.0)),
+        keys: Default::default(),
     }))
 }
 

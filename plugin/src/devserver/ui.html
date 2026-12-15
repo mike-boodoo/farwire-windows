@@ -85,6 +85,8 @@ button.s.on { background: #d6c84f; border-color: #d6c84f; }
 .piano .bk { width: 16px; height: 56px; background: #1b1d21; border: 1px solid #000; z-index: 1; }
 .piano .wk.lit { background: var(--mrecv); } .piano .bk.lit { background: #3c9a5d; }
 .toast { position: fixed; bottom: 14px; left: 50%; transform: translateX(-50%); background: #3a1f1f; border: 1px solid var(--rec); padding: 6px 12px; border-radius: 6px; display: none; z-index: 3; }
+.linked:empty { display: none; }
+.linked { background: #1d3326; border: 1px solid #3c9a5d; color: #bfe8cc; padding: 3px 10px; border-radius: 12px; font-size: 12px; }
 .empty { padding: 40px; text-align: center; color: var(--dim); }
 </style>
 </head>
@@ -92,6 +94,7 @@ button.s.on { background: #d6c84f; border-color: #d6c84f; }
 <div class="top">
   <h1>farwire dev</h1>
   <span class="dim" id="relay"></span>
+  <span id="linked" class="linked"></span>
   <span class="grow"></span>
   <label class="dim">Rate <select id="newRate"><option>44100</option><option selected>48000</option><option>88200</option><option>96000</option></select></label>
   <label class="dim">Block <select id="newBlock"><option>64</option><option>128</option><option selected>256</option><option>512</option><option>1024</option></select></label>
@@ -159,6 +162,7 @@ function morph(from, to) {
 // ------------------------------------------------------------ drawing
 function render() {
   document.getElementById("relay").textContent = `relay ${S.relay}`;
+  document.getElementById("linked").textContent = S.linked || "";
   const html = S.daws.length ? S.daws.map(dawCard).join("") : `<div class="empty">No virtual DAWs. Add one with <b>+ DAW</b>.</div>`;
   const next = document.createElement("div");
   next.id = "app";

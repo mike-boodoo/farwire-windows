@@ -8,6 +8,8 @@
 //! Send MIDI and Receive MIDI do the same for MIDI: what you play into the plugin
 //! comes out of the plugin on someone else's track, to play their instrument.
 
+pub mod devenv;
+pub mod devserver;
 pub mod editor;
 pub mod engine;
 pub mod feature;
@@ -66,7 +68,7 @@ pub struct FarwireParams {
 impl Default for FarwireParams {
     fn default() -> Self {
         Self {
-            editor_state: EguiState::from_size(480, 680),
+            editor_state: EguiState::from_size(520, 780),
             config: Arc::new(RwLock::new(Config::default())),
             mode: EnumParam::new("Mode", Mode::Send),
             record: BoolParam::new("Record", false),
@@ -197,6 +199,9 @@ impl Plugin for Farwire {
         if self.running.is_none() {
             nih_error!("farwire: could not start the network thread");
             return false;
+        }
+        if let Some(dev) = devenv::get() {
+            dev.register(&self.shared, &self.params.config);
         }
         true
     }

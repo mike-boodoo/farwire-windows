@@ -2,7 +2,7 @@
 //! heard: an electric-piano-ish tone with a fast attack, a slow fade while held,
 //! and the sustain pedal. It plays whatever MIDI leaves a track's inserts.
 
-use farwire_plugin::shared::MidiMsg;
+use crate::shared::MidiMsg;
 
 const VOICES: usize = 16;
 

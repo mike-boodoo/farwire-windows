@@ -31,6 +31,9 @@ pub(crate) struct EguiEditor<T> {
     /// The scaling factor reported by the host, if any. On macOS this will never be set and we
     /// should use the system scaling factor instead.
     pub(crate) scaling_factor: AtomicCell<Option<f32>>,
+
+    /// farwire addition: keys the host passes to the plugin instead of the window.
+    pub(crate) keys: Arc<crate::keys::KeyBridge>,
 }
 
 /// This version of `baseview` uses a different version of `raw_window_handle than NIH-plug, so we
@@ -73,6 +76,7 @@ where
         let state = self.user_state.clone();
         let egui_state = self.egui_state.clone();
         let srgb = self.srgb;
+        let keys = self.keys.clone();
 
         let (unscaled_width, unscaled_height) = self.egui_state.size();
         let scaling_factor = self.scaling_factor.load();
@@ -131,7 +135,9 @@ where
                 // this we would also have a blank GUI when it gets first opened because most DAWs open
                 // their GUI while the window is still unmapped.
                 egui_ctx.request_repaint();
+                keys.feed(egui_ctx);
                 (update)(egui_ctx, &setter, &mut state.write());
+                keys.after_frame(egui_ctx);
             },
         );
 
@@ -175,6 +181,10 @@ where
 
     fn param_values_changed(&self) {
         // Same
+    }
+
+    fn on_key(&self, character: Option<char>, virtual_key: i16, modifiers: i16, pressed: bool) -> bool {
+        self.keys.on_key(character, virtual_key, modifiers, pressed)
     }
 }
 

@@ -85,6 +85,8 @@ pub struct Engine {
     /// The audio thread is recording but the take couldn't start yet (still joining the
     /// session): (where it started, rate, MIDI, audio samples let go since). Retried each tick.
     rec_waiting: Option<(u64, u32, bool, u64)>,
+    /// Where the take being recorded started: (position, rate, MIDI).
+    rec_params: Option<(u64, u32, bool)>,
     rec_rate: u32,
     pending_audio: Vec<f32>,
     pending_midi: Vec<MidiEvent>,
@@ -136,6 +138,7 @@ impl Engine {
             next_code_try: now,
             rec_take: None,
             rec_waiting: None,
+            rec_params: None,
             rec_rate: host_rate.max(1),
             pending_audio: Vec::new(),
             pending_midi: Vec::new(),
@@ -209,10 +212,15 @@ impl Engine {
         if (relay.clone(), room.clone()) != self.conn_key {
             // A different room is a different session: start a fresh replica.
             if room != self.conn_key.1 {
+                // Still recording: the take goes on in the new session.
+                let resume = self.rec_take.is_some().then_some(self.rec_params).flatten();
                 if self.rec_take.is_some() {
                     self.finish_take(None);
                 }
                 self.reset_replica();
+                if let Some((pos, rate, midi)) = resume {
+                    self.rec_waiting = Some((pos, rate, midi, 0));
+                }
             }
             self.client = None;
             self.conn_key = (relay.clone(), room.clone());
@@ -260,6 +268,12 @@ impl Engine {
 
     /// A fresh replica for the room in the config: admits itself if the invite
     /// secret is known, otherwise knocks once connected.
+    /// The replica is the session the config names (not one being left while joining another).
+    fn replica_matches_room(&self) -> bool {
+        let room = self.config.read().room.trim().to_string();
+        !room.is_empty() && room == self.conn_key.1
+    }
+
     fn reset_replica(&mut self) {
         let (room_hex, secret) = {
             let c = self.config.read();
@@ -543,6 +557,11 @@ impl Engine {
             self.record_status = "join a room before recording".into();
             return None;
         }
+        if !self.replica_matches_room() {
+            // Joining: the replica is still the old session's, so a channel made now would be lost.
+            self.record_status = "waiting to be in the session before recording".into();
+            return None;
+        }
         let what = if midi { "MIDI" } else { "channel" };
         let name = match (name.is_empty(), me.is_empty()) {
             (false, _) => name,
@@ -615,11 +634,16 @@ impl Engine {
     /// positions count from when the audio thread started, so a MIDI take keeps that start.
     fn try_start_take(&mut self) {
         let Some((pos, rate, midi, skipped)) = self.rec_waiting else { return };
+        // Not in a session yet (say, armed while joining): wait for it.
+        if !self.replica_matches_room() {
+            return;
+        }
         let Some(ch) = self.ensure_own_channel(midi) else { return };
         let start = if midi { pos } else { pos + skipped };
         match self.peer.start_take(ch, start, rate) {
             Ok(take) => {
                 self.rec_take = Some(take);
+                self.rec_params = Some((start, rate, midi));
                 self.rec_waiting = None;
                 self.record_status = if midi { "playing live, recording".into() } else { "recording".into() };
             }

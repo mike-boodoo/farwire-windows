@@ -69,6 +69,17 @@ pub trait Editor: Send {
     /// loaded.
     fn param_values_changed(&self);
 
+    /// farwire addition: a key the host passed to the plugin window (VST3's
+    /// `IPlugView::onKeyDown`; Ableton Live, Cubase and others deliver typing this way
+    /// instead of to the window). `character` is the typed character, if any,
+    /// `virtual_key` VST3's `VirtualKeyCodes` value (0 for none) and `modifiers` VST3's
+    /// `KeyModifier` bits. Return true when the editor used the key, so the host doesn't
+    /// also treat it as a shortcut.
+    fn on_key(&self, character: Option<char>, virtual_key: i16, modifiers: i16, pressed: bool) -> bool {
+        let _ = (character, virtual_key, modifiers, pressed);
+        false
+    }
+
     // TODO: Reconsider adding a tick function here for the Linux `IRunLoop`. To keep this platform
     //       and API agnostic, add a way to ask the GuiContext if the wrapper already provides a
     //       tick function. If it does not, then the Editor implementation must handle this by

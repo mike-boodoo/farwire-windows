@@ -35,7 +35,7 @@ session code, so Mac, Windows and Linux producers can share a session.
 | `plugin/src/editor.rs` | The plugin window. |
 | `plugin/src/shared.rs` | State shared between threads, and the config saved with your project. |
 | `xtask/` | Bundler that turns the library into `.vst3` and `.clap` bundles. |
-| `devhost/` | The dev server (`cargo dev`): virtual DAWs running farwire, in a browser window. |
+| `devhost/` | `cargo dev`: the dev server on its own. The server itself is `plugin/src/devserver/`, which the plugin also runs inside the DAW (`plugin/src/devenv.rs`). |
 | `core/src/bin/session.rs` | A command-line producer: hosts a session, saves takes as WAV, can send a test tone. |
 | `hosttests/` | Tests of the built binaries in pluginval, Ardour and Carla. |
 | `install-windows.ps1` | Builds (if needed) and installs the plugin; `-UserOnly`, `-Uninstall`. |
@@ -101,6 +101,49 @@ A plugin's MIDI output goes wherever your DAW sends it. Reaper and Bitwig can ro
 to an instrument; not every DAW routes MIDI out of an effect plugin, so check yours.
 Remote MIDI is tested through the plugin's own code and in the dev server's virtual
 DAWs, but nobody has played it in a real DAW yet.
+
+## The plugin window and its development environment
+
+The plugin window starts with the **meeting**: the session's name and status, the
+relay, the invite link and short code (each with a Copy button), everyone in the
+session, and every channel in it, live ones in red. Below that is the
+**development environment**, then your mode, channel and effects. Relay, name and
+feature server settings sit under "Connection settings".
+
+The first farwire instance a DAW loads starts a development environment inside the
+DAW, shared by every instance in it:
+
+- a relay on this computer, `127.0.0.1:7447` (or a free port), which keeps its
+  sessions on disk so a saved project finds its session again;
+- the **virtual mixer** on `http://127.0.0.1:7460/` (or the next free port): the
+  dev server's mixer, with one **Virtual DAW**. That's a second producer whose DAW
+  has farwire on four tracks: a tone it sends, a keyboard it sends, a track that
+  plays you, and an instrument your MIDI plays.
+
+An instance whose project has no session goes into "Dev session" on the local relay.
+The first one starts it, and the others join. The Virtual DAW joins whatever session
+your instances are in on the local relay. So with nothing else running, you're in a
+session with another DAW that has the same plugin. Send from your DAW and its mixer
+plays you; arm its tone or play its keyboard and you hear it in yours. Click the link
+in the window to open the mixer.
+
+A session on another relay is a real meeting, and the Virtual DAW stays out of it
+unless you click **Add the virtual DAW to this session**. A project that already has
+a session keeps it. `FARWIRE_DEV=0` in the DAW's environment turns the development
+environment off.
+
+**Typing in the window.** Many Windows DAWs (Ableton Live, Cubase, FL Studio) keep
+keystrokes and pass them to a VST3 plugin through `IPlugView::onKeyDown`. nih-plug
+refused them, so nothing could be typed. Now those keys go to whichever text box has
+focus (`vendor/nih_plug_egui/src/keys.rs`), Ctrl+C, X and V included. When no text box
+has focus, the host keeps them, so the space bar still starts the transport. CLAP has
+no such call; there the window takes focus when a text box is clicked.
+
+To see the window without a DAW:
+
+    cargo run --release -p farwire-plugin --features standalone --example standalone -- --backend dummy
+
+(on Linux this needs the ALSA and JACK development packages).
 
 ## Dev server: virtual DAWs
 
