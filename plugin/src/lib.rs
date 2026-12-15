@@ -21,6 +21,7 @@ pub mod rt;
 pub mod settings;
 pub mod shared;
 pub mod synth;
+pub mod update;
 
 use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
@@ -160,7 +161,7 @@ impl Plugin for Farwire {
     const VENDOR: &'static str = "farwire";
     const URL: &'static str = "https://github.com/farwire/farwire";
     const EMAIL: &'static str = "info@example.com";
-    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+    const VERSION: &'static str = update::VERSION;
 
     const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
         AudioIOLayout {

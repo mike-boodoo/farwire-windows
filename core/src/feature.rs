@@ -268,7 +268,7 @@ pub(crate) fn ring() -> Arc<rustls::crypto::CryptoProvider> {
 }
 
 /// Public roots, plus the certificates in `ca_file` if given.
-fn client_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
+pub(crate) fn client_config(ca_file: Option<&Path>) -> Result<Arc<ClientConfig>, String> {
     static PUBLIC: OnceLock<Arc<ClientConfig>> = OnceLock::new();
     let build = |roots: RootCertStore| -> Result<Arc<ClientConfig>, String> {
         Ok(Arc::new(
@@ -312,7 +312,7 @@ const MAX_MODULE_RESPONSE: u64 = crate::module::MAX_WASM_BYTES as u64 + 64 * 102
 /// Largest request body a server reads, except for `POST /module`.
 const MAX_TEXT_BODY: usize = 16 * 1024;
 
-fn exchange(s: &mut (impl Read + Write), req: &[u8], limit: u64) -> Result<Vec<u8>, String> {
+pub(crate) fn exchange(s: &mut (impl Read + Write), req: &[u8], limit: u64) -> Result<Vec<u8>, String> {
     s.write_all(req).and_then(|_| s.flush()).map_err(|e| format!("send failed: {e}"))?;
     let mut resp = Vec::new();
     match Read::by_ref(s).take(limit).read_to_end(&mut resp) {
@@ -326,7 +326,7 @@ fn exchange(s: &mut (impl Read + Write), req: &[u8], limit: u64) -> Result<Vec<u
 /// Connects to the first address `host` resolves to that answers. A name like
 /// `localhost` can resolve to both `::1` and `127.0.0.1`, and the server may only
 /// listen on one of them.
-fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
+pub(crate) fn connect(host: &str, port: u16, timeout: Duration) -> io::Result<TcpStream> {
     connect_any((host, port).to_socket_addrs()?, timeout)
 }
 

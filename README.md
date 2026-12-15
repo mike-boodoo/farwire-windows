@@ -70,10 +70,39 @@ The relay is `cargo build --release -p farwire --bin relay`. For macOS, use
 Or push this repo to GitHub: the workflow builds Windows and Linux and
 uploads a zip for each. Each zip holds the plugin, `farwire-relay`,
 `farwire-session` and `farwire-feature-server`; the Windows zip also holds the
-installer, which installs the plugin without building. Pushing a tag like `v0.1.0` also attaches the zips to
-a GitHub release.
+installer, which installs the plugin without building.
 
 Installation and first-session steps are in [INSTALL.md](INSTALL.md).
+
+## Versions and updates
+
+**Every push to `main` is a release.** CI numbers it `<major>.<minor>.<build>`:
+`<major>.<minor>` comes from `plugin/Cargo.toml` (0.1 today), and `<build>` is the build
+workflow's run number, which only grows (0.1.57, then 0.1.58, …). `.github/version.sh` works
+it out, the build passes it to the plugin as `FARWIRE_VERSION`, and the `release` job
+publishes a GitHub release `v0.1.57` with the zips and a `latest.txt`:
+
+    version 0.1.57
+    notes <the merged pull request's title>
+    windows-x86_64 <SHA-256 of the zip> https://github.com/…/v0.1.57/farwire-windows-x86_64.zip
+    linux-x86_64 <SHA-256> https://github.com/…/v0.1.57/farwire-linux-x86_64.zip
+
+To start 0.2.x, change the version in `plugin/Cargo.toml` to `0.2.0`. A pushed tag `vX.Y.Z`
+is released as X.Y.Z. Pull requests and local builds are `0.1.1-dev` and aren't released.
+
+**The plugin window shows its version** next to its name, and checks
+`releases/latest/download/latest.txt` when it opens and every 6 hours. When there's a newer
+release it says so, with what changed and an **Update to v…** button. Updating downloads
+this platform's zip, checks its SHA-256 against `latest.txt`, and puts the new
+`farwire.vst3` and `farwire.clap` where this copy was loaded from, and in the other format's
+folder next to it if farwire is there too. The DAW keeps running the copy it has loaded;
+the new version runs the next time the DAW loads farwire (restart the DAW, or remove and
+re-add the plugin). Files in use are moved aside (`…old-farwire-<time>`) rather than
+overwritten, and cleared the next time farwire starts; if anything fails, what was
+replaced is put back. In Program Files, Windows asks for administrator permission once.
+Dev builds show their version but aren't offered updates. `FARWIRE_UPDATE_URL` points the
+check at another `latest.txt` (empty turns it off). Code: `plugin/src/update.rs`,
+`core/src/update.rs`.
 
 ## Remote MIDI: play someone else's instrument
 
@@ -280,6 +309,7 @@ pages can't drive it.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
 - `core/tests/relay_net.rs`: relay addresses and `farwires://` and `farwire+wss://` links, a session over a TLS relay and over WebSockets (plain, and behind an HTTPS proxy like Render's), big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
 - `api.rs` also has `two_computers_through_a_public_relay`, which does nothing unless told its role: CI (`.github/workflows/public-relay.yml`) runs it on two machines at once, a Linux host and a Windows guest, meeting at the public relay on Render. The host starts a session and claims a code; the guest joins with it and is let in; the guest hears the host's guitar and keyboard live, then from the finished takes on its own timeline, and the host hears the guest.
+- `plugin/tests/update.rs`: updating from a release served behind redirects, as GitHub does: both installed formats replaced and files in use moved aside then cleared; a download that doesn't match its checksum, or a release missing a format, changes nothing.
 - `plugin/tests/sharing.rs`: the dev session opened to the network (someone joins at this computer's network address), moved to a public TLS relay with its history (someone joins there and sees everything; the Virtual DAW and the short code follow), and brought back to this computer.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
