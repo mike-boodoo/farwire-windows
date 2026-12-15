@@ -1,0 +1,62 @@
+# Two computers in one session through farwire's public relay, the way two producers
+# would use it: a Linux machine starts a session there and claims a code made from
+# this run's number, and a Windows machine joins with that code. The guest hears the
+# host's guitar and keyboard live and then from the finished takes, and the host hears
+# the guest's audio. See `two_computers_through_a_public_relay` in
+# plugin/src/devserver/api.rs. Run it by hand to try another relay.
+name: public relay
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      relay:
+        description: Relay to meet at
+        default: wss://farwire-relay.onrender.com
+
+jobs:
+  two-computers:
+    strategy:
+      # If one side fails, stop the other rather than leave it waiting.
+      fail-fast: true
+      matrix:
+        include:
+          - role: host
+            os: ubuntu-24.04
+          - role: guest
+            os: windows-2022
+    name: ${{ matrix.role }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libx11-xcb-dev libxcursor-dev libgl1-mesa-dev libxcb-icccm4-dev libxcb-dri2-0-dev libxkbcommon-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build
+        run: cargo test --release -p farwire-plugin --lib --no-run
+
+      - name: Meet through the relay
+        shell: bash
+        env:
+          FARWIRE_E2E_RELAY: ${{ inputs.relay || 'wss://farwire-relay.onrender.com' }}
+          FARWIRE_E2E_ROLE: ${{ matrix.role }}
+          # The other machine may take this long to build and show up.
+          FARWIRE_E2E_MINUTES: "40"
+        run: |
+          set -euo pipefail
+          id='${{ github.run_id }}'
+          # The same 10 digits on both machines, different on every run and attempt.
+          export FARWIRE_E2E_CODE="$(printf '%09d' "$((10#${id: -9}))")$(( ${{ github.run_attempt }} % 10 ))"
+          echo "relay $FARWIRE_E2E_RELAY, code $FARWIRE_E2E_CODE, $FARWIRE_E2E_ROLE"
+          cargo test --release -p farwire-plugin --lib two_computers_through_a_public_relay -- --nocapture
