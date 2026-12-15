@@ -8,9 +8,12 @@ use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-/// The public relay built into this copy of farwire, if the build named one
-/// (`FARWIRE_PUBLIC_RELAY` at build time).
-pub const BUILT_IN_PUBLIC_RELAY: Option<&str> = option_env!("FARWIRE_PUBLIC_RELAY");
+/// The public relay built into this copy of farwire: farwire's own on Render, unless the
+/// build names another with `FARWIRE_PUBLIC_RELAY`.
+pub const BUILT_IN_PUBLIC_RELAY: &str = match option_env!("FARWIRE_PUBLIC_RELAY") {
+    Some(r) => r,
+    None => "wss://farwire-relay.onrender.com",
+};
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Settings {
@@ -76,14 +79,16 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> bool {
     std::fs::write(p, text).is_ok()
 }
 
-/// The public relay to use: this computer's setting, else `FARWIRE_PUBLIC_RELAY`, else
-/// the one built in. None when there isn't one.
+/// The public relay to use: this computer's setting, else `FARWIRE_PUBLIC_RELAY` (set but
+/// empty: none), else the one built in. None when there isn't one.
 pub fn public_relay() -> Option<String> {
-    let set = load().public_relay;
-    let env = std::env::var("FARWIRE_PUBLIC_RELAY").ok();
-    [Some(set), env, BUILT_IN_PUBLIC_RELAY.map(str::to_string)]
-        .into_iter()
-        .flatten()
-        .map(|r| r.trim().to_string())
-        .find(|r| !r.is_empty())
+    let set = load().public_relay.trim().to_string();
+    if !set.is_empty() {
+        return Some(set);
+    }
+    let chosen = match std::env::var("FARWIRE_PUBLIC_RELAY") {
+        Ok(env) => env,
+        Err(_) => BUILT_IN_PUBLIC_RELAY.to_string(),
+    };
+    Some(chosen.trim().to_string()).filter(|r| !r.is_empty())
 }

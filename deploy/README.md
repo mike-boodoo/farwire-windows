@@ -58,6 +58,18 @@ The relay keeps every session's history (encrypted, it can't read it) in
 `/var/lib/farwire`, so it grows with finished takes. `--max-per-ip` (64 by default)
 limits connections from one address.
 
+## Render (how farwire's own relay runs)
+
+`render.yaml` at the repository root describes the relay as a free Docker web service:
+in Render, **New > Blueprint**, pick the repository, and it builds
+`deploy/render.Dockerfile`. The relay takes WebSocket connections on `$PORT` behind Render's
+HTTPS, so DAWs use `wss://<service>.onrender.com`. farwire's own is
+`wss://farwire-relay.onrender.com`, built into the plugin as the default public relay.
+
+The free plan sleeps after 15 minutes without traffic (the plugin waits up to 90 seconds
+for it to wake) and has no lasting disk, so sessions it kept are forgotten when it restarts.
+For lasting sessions, use a paid plan and add a disk mounted at `/data`.
+
 ## Docker
 
     docker build -f deploy/Dockerfile -t farwire-relay .

@@ -23,6 +23,8 @@ session code, so Mac, Windows and Linux producers can share a session.
 | `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
 | `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
 | `core/src/bin/relay.rs` | The relay server, including the short-code directory, TLS (`--tls`, `--cert`/`--key` or `--self-signed`) and `--check`. |
+| `core/src/ws.rs` | Relay connections over WebSocket, for relays behind a web host's HTTPS (`wss://`). |
+| `render.yaml` | farwire's public relay as a free Render web service (`deploy/render.Dockerfile`). |
 | `core/src/tls.rs` | TLS for relay connections, split so one thread reads while another writes; which certificates to trust. |
 | `deploy/` | Setting up a public relay: `setup-relay.sh` for a Debian or Ubuntu server, and a Dockerfile. |
 | `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
@@ -187,14 +189,24 @@ development environment has a switch, **Who can join**:
   with the new invite link or code can join, from anywhere. Choosing **This computer**
   again brings it back, with whatever happened meanwhile.
 
-The public relay is a setting for the whole computer (under Development environment, or
-in Connection settings), saved in `settings.txt` next to your identity key. `FARWIRE_PUBLIC_RELAY`
-overrides an empty setting, and a build can set a default with `FARWIRE_PUBLIC_RELAY` at
-build time. "Start a session" with no relay set uses the dev environment's relay (as the
+The public relay is farwire's own, **`wss://farwire-relay.onrender.com`**, unless you set
+another for the whole computer (under Development environment, or in Connection settings,
+saved in `settings.txt` next to your identity key). `FARWIRE_PUBLIC_RELAY` in the DAW's
+environment overrides it (empty: no public relay), and a build can name another default
+with `FARWIRE_PUBLIC_RELAY` at build time.
+
+farwire's relay runs on Render's free plan (`render.yaml`, `deploy/render.Dockerfile`), so:
+it sleeps after 15 minutes with nobody connected and takes up to a minute to wake (the
+plugin waits); and a restart forgets what it kept, so a session nobody is connected to
+can be lost when it sleeps. Instances still connected resend what they made. For sessions
+that must last, give the service a paid plan with a disk mounted at `/data`, or run your
+own relay (below). "Start a session" with no relay set uses the dev environment's relay (as the
 switch says) or else the public relay.
 
 **Relay addresses.** `host:7447` is a plain relay. `tls://host` is a relay with TLS on port
-443 (`tls://host:8443` for another port); its invite links start with `farwires://`. Room
+443 (`tls://host:8443` for another port); its invite links start with `farwires://`.
+`wss://host` is a relay behind a web host's HTTPS, reached through a WebSocket (`relay --ws`);
+its links start with `farwire+wss://`. Room
 traffic is end-to-end encrypted with the room key either way. TLS also hides which
 sessions you use, and gets through networks that only let web traffic out. A relay with a
 self-signed certificate is trusted by pointing `FARWIRE_RELAY_CA` at a copy of it.
@@ -266,7 +278,7 @@ pages can't drive it.
 
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
-- `core/tests/relay_net.rs`: relay addresses and `farwires://` links, a session over a TLS relay, big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
+- `core/tests/relay_net.rs`: relay addresses and `farwires://` and `farwire+wss://` links, a session over a TLS relay and over WebSockets (plain, and behind an HTTPS proxy like Render's), big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
 - `plugin/tests/sharing.rs`: the dev session opened to the network (someone joins at this computer's network address), moved to a public TLS relay with its history (someone joins there and sees everything; the Virtual DAW and the short code follow), and brought back to this computer.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.

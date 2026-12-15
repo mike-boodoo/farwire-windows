@@ -74,7 +74,8 @@ fn the_dev_session_opens_to_the_network_then_the_internet_and_comes_back() {
     std::fs::create_dir_all(&dir).unwrap();
     std::env::set_var("FARWIRE_SETTINGS", dir.join("settings.txt"));
     std::env::set_var("FARWIRE_LAN_IP", "127.0.0.1");
-    std::env::remove_var("FARWIRE_PUBLIC_RELAY");
+    // No public relay at first, not even the built-in one.
+    std::env::set_var("FARWIRE_PUBLIC_RELAY", "");
 
     let dev = devenv::get().expect("the dev environment starts");
     assert_eq!(dev.share(), Share::ThisComputer);
