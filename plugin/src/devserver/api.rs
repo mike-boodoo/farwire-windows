@@ -721,6 +721,9 @@ mod tests {
         wait("Ben's instrument plays A4", 10, || keys_track(&ben, |t| t.sounding() == vec![69] && t.peak[0] > 0.02));
         keys_track(&ana, |t| assert_eq!(t.sounding(), vec![69], "Ana hears her own instrument too"));
         assert!(app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0xF8, 0, 0]]})).is_err(), "clock isn't a key");
+        // Hold it a moment, as a player would: a note only a few milliseconds long in the
+        // take can start and end between two looks at Ben's instrument on a slow machine.
+        std::thread::sleep(Duration::from_millis(500));
         app.route("POST", &["daws", &ana_d, "tracks", &ana_keys], &json!({"keys": [[0x80, 69, 0]]})).unwrap();
         wait("Ben's A4 is let go", 10, || keys_track(&ben, |t| t.sounding().is_empty()));
 
