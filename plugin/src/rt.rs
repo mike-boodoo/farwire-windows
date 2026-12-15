@@ -5,6 +5,7 @@
 //! through others, and finished takes are read from an `ArcSwap` timeline.
 
 use crate::shared::{LiveMidi, MidiBuf, MidiMsg, Mode, Shared, ToNet, CHUNK};
+use crate::synth::Synth;
 use farwire::midi::{self, HeldNotes};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -27,6 +28,9 @@ pub struct BlockInfo {
     /// Receive mode: keep the track's own input and add the remote channel on top.
     /// Receive MIDI mode: pass this track's own MIDI through alongside the remote notes.
     pub input_thru: bool,
+    /// Receive MIDI mode: also play the notes on the built-in synth, into this track's
+    /// audio, for DAWs that don't route a plugin's MIDI out to an instrument.
+    pub preview: bool,
 }
 
 pub struct RtState {
@@ -60,6 +64,12 @@ pub struct RtState {
     was_live_midi: bool,
     /// Where the transport should be at the next block, to notice stops, jumps and loops.
     expect_pos: Option<i64>,
+    /// Receive MIDI: plays the notes into the track's audio when `BlockInfo::preview` is on,
+    /// and keeps track of which keys are down for the window either way.
+    synth: Synth,
+    synth_l: Vec<f32>,
+    synth_r: Vec<f32>,
+    synth_on: bool,
 }
 
 impl RtState {
@@ -95,6 +105,10 @@ impl RtState {
             last_live_at: None,
             was_live_midi: false,
             expect_pos: None,
+            synth: Synth::default(),
+            synth_l: vec![0.0; max_block.max(1)],
+            synth_r: vec![0.0; max_block.max(1)],
+            synth_on: false,
         }
     }
 
@@ -137,7 +151,48 @@ impl RtState {
             self.process_block(channels, done, len, pos, info, &gains[done..done + len]);
             done += len;
         }
+        self.preview(channels, n, info, gains, midi_out);
         self.free_pos += n as i64;
+    }
+
+    /// Receive MIDI: the notes going out also play the built-in synth, which shows the
+    /// window which keys are down and, with `preview` on, sounds on this track.
+    fn preview(&mut self, channels: &mut [&mut [f32]], n: usize, info: &BlockInfo, gains: &[f32], midi_out: &MidiBuf) {
+        if info.mode != Mode::ReceiveMidi {
+            if self.synth_on {
+                self.synth.silence();
+                self.synth_on = false;
+                self.shared.midi_notes[0].store(0, Ordering::Relaxed);
+                self.shared.midi_notes[1].store(0, Ordering::Relaxed);
+            }
+            return;
+        }
+        self.synth_on = true;
+        let n = n.min(self.synth_l.len());
+        let (l, r) = (&mut self.synth_l[..n], &mut self.synth_r[..n]);
+        l.fill(0.0);
+        r.fill(0.0);
+        self.synth.render(l, r, midi_out.as_slice(), self.rate);
+        let mask = self.synth.held_mask();
+        self.shared.midi_notes[0].store(mask[0], Ordering::Relaxed);
+        self.shared.midi_notes[1].store(mask[1], Ordering::Relaxed);
+        if !info.preview {
+            return;
+        }
+        match channels {
+            [a] => {
+                for i in 0..n {
+                    a[i] += 0.5 * (l[i] + r[i]) * gains[i];
+                }
+            }
+            [a, b, ..] => {
+                for i in 0..n {
+                    a[i] += l[i] * gains[i];
+                    b[i] += r[i] * gains[i];
+                }
+            }
+            [] => {}
+        }
     }
 
     /// Starts and stops takes. Audio records while Record is on and the DAW plays (or

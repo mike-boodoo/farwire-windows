@@ -18,7 +18,9 @@ pub mod gl_probe;
 pub mod host;
 pub mod identity;
 pub mod rt;
+pub mod settings;
 pub mod shared;
+pub mod synth;
 
 use nih_plug::midi::MidiResult;
 use nih_plug::prelude::*;
@@ -63,6 +65,11 @@ pub struct FarwireParams {
 
     #[id = "thru"]
     pub input_thru: BoolParam,
+
+    /// Receive MIDI: play the notes on farwire's own synth too, so you hear them on this
+    /// track even when the DAW doesn't route farwire's MIDI out to an instrument.
+    #[id = "synth"]
+    pub preview_synth: BoolParam,
 }
 
 impl Default for FarwireParams {
@@ -87,6 +94,7 @@ impl Default for FarwireParams {
             .with_string_to_value(formatters::s2v_f32_gain_to_db()),
             jitter_ms: IntParam::new("Jitter buffer", 80, IntRange::Linear { min: 10, max: 1000 }).with_unit(" ms"),
             input_thru: BoolParam::new("Input thru", false),
+            preview_synth: BoolParam::new("Built-in synth", true),
         }
     }
 }
@@ -204,7 +212,8 @@ impl Plugin for Farwire {
             return false;
         }
         if let Some(dev) = devenv::get() {
-            dev.register(&self.shared, &self.params.config, joining);
+            let params = self.params.clone();
+            dev.register(&self.shared, &self.params.config, joining, Box::new(move || params.mode.value()));
         }
         true
     }
@@ -225,6 +234,7 @@ impl Plugin for Farwire {
             pos: transport.pos_samples(),
             jitter_samples: (self.params.jitter_ms.value() as f32 * rate / 1000.0) as usize,
             input_thru: self.params.input_thru.value(),
+            preview: self.params.preview_synth.value(),
         };
         self.midi_in.clear();
         while let Some(event) = context.next_event() {

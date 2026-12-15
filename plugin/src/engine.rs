@@ -222,6 +222,10 @@ impl Engine {
                     self.rec_waiting = Some((pos, rate, midi, 0));
                 }
             }
+            if relay != self.conn_key.0 {
+                // The session moved to another relay: claim its code there too.
+                self.code_registered = false;
+            }
             self.client = None;
             self.conn_key = (relay.clone(), room.clone());
             self.next_attempt = Instant::now();
@@ -234,7 +238,7 @@ impl Engine {
             return;
         }
         if relay.is_empty() {
-            self.status = "enter a relay address (host:port)".into();
+            self.status = "enter a relay address (host:7447 or tls://host)".into();
             return;
         }
         if Instant::now() < self.next_attempt {

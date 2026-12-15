@@ -1,0 +1,13 @@
+# Render Blueprint for the farwire relay: a free web service at
+# https://farwire-relay.onrender.com, which DAWs use as wss://farwire-relay.onrender.com.
+# In Render: New > Blueprint, pick this repository. See deploy/README.md.
+services:
+  - type: web
+    name: farwire-relay
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./deploy/render.Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true

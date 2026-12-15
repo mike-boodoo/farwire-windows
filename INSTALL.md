@@ -51,12 +51,26 @@ Then rescan plug-ins in your DAW.
 
 ## Running the relay
 
-One machine both producers can reach runs the relay:
+Producers on the same network don't need one: in the plugin window, under
+Development environment, set **Who can join** to **My network**.
+
+Producers in different places need a relay they can all reach. On a Debian or Ubuntu
+server with a domain name pointing at it:
+
+    curl -fsSLO https://raw.githubusercontent.com/mike-boodoo/farwire-windows/main/deploy/setup-relay.sh
+    sudo bash setup-relay.sh --domain relay.example.com --email you@example.com
+
+Then put `tls://relay.example.com` in the plugin as the **public relay** and set **Who can
+join** to **Anyone**. See [deploy/README.md](deploy/README.md) for the details, a plain
+relay without a domain, and Docker.
+
+Or run it by hand on any machine everyone can reach:
 
     farwire-relay 0.0.0.0:7447 --data ./farwire-rooms
 
 `--data` keeps sessions across restarts. Open TCP port 7447 on that machine
-(a small VPS works; at home, forward the port on your router).
+(at home, forward the port on your router). `farwire-relay --check host:7447` (or
+`--check tls://relay.example.com`) tells you whether a relay answers.
 
 The relay can't read sessions: everything is encrypted with a key only the
 participants have. It sees who connects, when, and how much they send.
@@ -67,7 +81,7 @@ Nobody can pretend to be you: every change is signed with your own key.
 Sessions work like meetings.
 
 1. Both producers: put farwire on a track, open its window, and enter the
-   relay address (`host:7447`) and your name.
+   relay address (`host:7447`, or `tls://host`) and your name.
 2. The host: under "Start a session", give it a name and press Start. You get:
    - an **invite link** (`farwire://…`): whoever opens it joins straight away;
    - a **code** like `482-913-0571`: whoever types it waits until you press

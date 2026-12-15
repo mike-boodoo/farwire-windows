@@ -10,7 +10,9 @@ instrument in someone else's DAW plays it, live while you play and from the take
 afterwards (see [Remote MIDI](#remote-midi-play-someone-elses-instrument)).
 
 This repo builds a VST3 and CLAP plugin for Windows and Linux, plus the relay
-server it connects through. macOS builds live in
+server it connects through. DAWs on different computers meet at a relay they can all
+reach: one on your network, or a small server (see
+[Playing with other computers](#playing-with-other-computers)). macOS builds live in
 [farwire-macos](https://github.com/mike-boodoo/farwire-macos), which runs the same
 session code, so Mac, Windows and Linux producers can share a session.
 
@@ -20,7 +22,11 @@ session code, so Mac, Windows and Linux producers can share a session.
 |---|---|
 | `core/` | Session CRDT, audio codec and effects, peer replica, TCP relay and client. No plugin dependencies. |
 | `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
-| `core/src/bin/relay.rs` | The relay server, including the short-code directory. |
+| `core/src/bin/relay.rs` | The relay server, including the short-code directory, TLS (`--tls`, `--cert`/`--key` or `--self-signed`) and `--check`. |
+| `core/src/ws.rs` | Relay connections over WebSocket, for relays behind a web host's HTTPS (`wss://`). |
+| `render.yaml` | farwire's public relay as a free Render web service (`deploy/render.Dockerfile`). |
+| `core/src/tls.rs` | TLS for relay connections, split so one thread reads while another writes; which certificates to trust. |
+| `deploy/` | Setting up a public relay: `setup-relay.sh` for a Debian or Ubuntu server, and a Dockerfile. |
 | `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
 | `core/src/reverb.rs` | The preloaded reverb. |
 | `core/src/module.rs` | Signed WebAssembly modules: the bundle format, signature checks, and the sandboxed, metered host. |
@@ -128,6 +134,23 @@ session with another DAW that has the same plugin. Send from your DAW and its mi
 plays you; arm its tone or play its keyboard and you hear it in yours. Click the link
 in the window to open the mixer.
 
+**Playing the Virtual DAW's keyboard into your DAW.** Its Keys track is armed from the
+start, so the mixer's keyboard (mouse, or A W S E D F… on your computer keyboard) plays
+live into the session. Put farwire on a track in your DAW in **Receive MIDI**. In the
+dev session it picks the Virtual DAW's keyboard by itself. The keys light up on a
+keyboard in the plugin window, and farwire's **built-in synth** plays them on that
+track, so you hear them even in a DAW that doesn't pass a plugin's MIDI output to an
+instrument. Turn the synth off once farwire's MIDI output drives an instrument of your own.
+
+**Identifiers in the mixer.** Each DAW in the mixer has a session bar with the
+session's name and ID (`#c747ae0a`, the same ID the plugin shows next to the session
+name), the invite link and code, the relay, everyone in the session with their
+producer IDs, and the DAW's own ID. The plugin lists the same producer IDs under
+People. To reconnect a DAW in the mixer to your plugin's session, copy the invite link
+or code from the plugin window, paste it into **Connect**, and every farwire instance in
+that DAW joins it. A DAW connected by hand stays in that session; **Follow my DAW**
+lets the Virtual DAW go back to following your plugin.
+
 A session on another relay is a real meeting, and the Virtual DAW stays out of it
 unless you click **Add the virtual DAW to this session**. A project that already names a
 relay or a session keeps it, even when that relay is on `127.0.0.1:7447`. `FARWIRE_DEV=0` in the DAW's environment turns the development
@@ -145,6 +168,61 @@ To see the window without a DAW:
     cargo run --release -p farwire-plugin --features standalone --example standalone -- --backend dummy
 
 (on Linux this needs the ALSA and JACK development packages).
+
+## Playing with other computers
+
+DAWs meet at a **relay**: a small server that passes each session's encrypted traffic
+between them and keeps its history for people who join later. Every invite link and
+code carries the relay's address, so whoever has the link needs to be able to reach that
+relay. The dev environment's relay listens on `127.0.0.1`, which only this computer can
+reach, so out of the box only DAWs on this computer can join. The window says so, and the
+development environment has a switch, **Who can join**:
+
+- **This computer**: as before.
+- **My network**: other computers on the same network (home, studio) connect to this
+  computer directly, at its network address on port 7448 (`192.168.1.20:7448`). No server
+  is needed. Invite links and codes carry that address from then on. Windows or macOS may
+  ask whether to let your DAW accept connections; allow it on private networks.
+- **Anyone (internet)**: the session moves to the **public relay**. Its history (session
+  changes, finished takes, who's in it) is copied there first, then every instance in it,
+  the Virtual DAW included, reconnects there and the short code is claimed there. Anyone
+  with the new invite link or code can join, from anywhere. Choosing **This computer**
+  again brings it back, with whatever happened meanwhile.
+
+The public relay is farwire's own, **`wss://farwire-relay.onrender.com`**, unless you set
+another for the whole computer (under Development environment, or in Connection settings,
+saved in `settings.txt` next to your identity key). `FARWIRE_PUBLIC_RELAY` in the DAW's
+environment overrides it (empty: no public relay), and a build can name another default
+with `FARWIRE_PUBLIC_RELAY` at build time.
+
+farwire's relay runs on Render's free plan (`render.yaml`, `deploy/render.Dockerfile`), so:
+it sleeps after 15 minutes with nobody connected and takes up to a minute to wake (the
+plugin waits); and a restart forgets what it kept, so a session nobody is connected to
+can be lost when it sleeps. Instances still connected resend what they made. For sessions
+that must last, give the service a paid plan with a disk mounted at `/data`, or run your
+own relay (below). "Start a session" with no relay set uses the dev environment's relay (as the
+switch says) or else the public relay.
+
+**Relay addresses.** `host:7447` is a plain relay. `tls://host` is a relay with TLS on port
+443 (`tls://host:8443` for another port); its invite links start with `farwires://`.
+`wss://host` is a relay behind a web host's HTTPS, reached through a WebSocket (`relay --ws`);
+its links start with `farwire+wss://`. Room
+traffic is end-to-end encrypted with the room key either way. TLS also hides which
+sessions you use, and gets through networks that only let web traffic out. A relay with a
+self-signed certificate is trusted by pointing `FARWIRE_RELAY_CA` at a copy of it.
+
+**Running a public relay.** On a Debian or Ubuntu server (a small VPS is plenty):
+
+    curl -fsSLO https://raw.githubusercontent.com/mike-boodoo/farwire-windows/main/deploy/setup-relay.sh
+    sudo bash setup-relay.sh --domain relay.example.com --email you@example.com
+
+It builds the relay, runs it as a service, gets a Let's Encrypt certificate (renewals are
+picked up without a restart), and prints the address to put in the plugin
+(`tls://relay.example.com`). Without `--domain` you get a plain relay on port 7447. See
+[deploy/README.md](deploy/README.md), which also covers Docker.
+
+Live audio still goes through the relay. Direct connections between DAWs for lower
+latency are the next step; the relay stays as the meeting point and history.
 
 ## Dev server: virtual DAWs
 
@@ -200,6 +278,8 @@ pages can't drive it.
 
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
+- `core/tests/relay_net.rs`: relay addresses and `farwires://` and `farwire+wss://` links, a session over a TLS relay and over WebSockets (plain, and behind an HTTPS proxy like Render's), big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
+- `plugin/tests/sharing.rs`: the dev session opened to the network (someone joins at this computer's network address), moved to a public TLS relay with its history (someone joins there and sees everything; the Virtual DAW and the short code follow), and brought back to this computer.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
 - `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
@@ -421,8 +501,10 @@ and automated tests. A session saved in the project always wins.
   versions ignore MIDI channels; they don't break.
 - Receive MIDI plays one MIDI channel per farwire instance. For two players, use two
   instances.
-- Live audio is 8-bit mu-law over TCP. It is a placeholder for Opus over UDP;
-  finished takes are always lossless.
+- Live audio is 8-bit mu-law over TCP, through the relay. It is a placeholder for
+  Opus over direct connections between DAWs; finished takes are always lossless.
+- Sharing the dev session moves the instances in this DAW. Another DAW on the same
+  computer in the same session stays on the local relay until you move it too.
 - No transport sync between DAWs. Takes land at the song position they were
   recorded at, so both projects need the same tempo and start.
 - Three built-in effects (low-pass, high-pass, gain). Third-party plugins on

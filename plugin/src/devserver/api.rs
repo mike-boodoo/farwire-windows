@@ -35,6 +35,9 @@ pub struct App {
     /// Shown at the top of the page: which real DAW this mixer is linked with, when
     /// the plugin runs it (`devenv.rs`).
     pub linked: Mutex<String>,
+    /// DAWs someone pointed at a session by hand, with the link or code they gave.
+    /// The dev environment leaves these where they are instead of following your DAW.
+    pub pinned: Mutex<std::collections::HashMap<u32, String>>,
 }
 
 const PEOPLE: &[&str] = &["Ana", "Ben", "Cleo", "Dev", "Eli", "Fay", "Gus", "Hana", "Ivo", "Jun", "Kai", "Lou"];
@@ -50,7 +53,7 @@ fn missing(what: &str) -> (u16, String) {
 
 impl App {
     pub fn new(relay: String, default_rate: u32, default_block: usize) -> Arc<App> {
-        Arc::new(App { daws: Mutex::new(Vec::new()), relay, default_rate, default_block, next_daw: Mutex::new(1), linked: Mutex::new(String::new()) })
+        Arc::new(App { daws: Mutex::new(Vec::new()), relay, default_rate, default_block, next_daw: Mutex::new(1), linked: Mutex::new(String::new()), pinned: Mutex::default() })
     }
 
     pub fn daw(&self, id: u32) -> Option<Arc<Daw>> {
@@ -109,7 +112,17 @@ impl App {
     }
 
     pub fn state(&self) -> Value {
-        let daws: Vec<Value> = self.daws.lock().iter().map(|d| daw_json(d)).collect();
+        let pinned = self.pinned.lock().clone();
+        let daws: Vec<Value> = self
+            .daws
+            .lock()
+            .iter()
+            .map(|d| {
+                let mut v = daw_json(d);
+                v["pinned"] = json!(pinned.get(&d.id));
+                v
+            })
+            .collect();
         json!({ "relay": self.relay, "daws": daws, "linked": *self.linked.lock() })
     }
 
@@ -127,6 +140,19 @@ impl App {
                 Ok(json!({ "id": d.id }))
             }
             ("POST", ["daws", "starter"]) => Ok(json!({ "id": self.add_starter_daw().id })),
+            ("POST", ["daws", d, "join"]) => {
+                let daw = self.daw_of(d)?;
+                let link = body["link"].as_str().map(str::trim).filter(|l| !l.is_empty()).ok_or_else(|| bad("paste the invite link or code your plugin shows"))?;
+                farwire::room::parse_join(link).map_err(|e| bad(e.to_string()))?;
+                self.pinned.lock().insert(daw.id, link.to_string());
+                daw.join_all(link);
+                Ok(json!({}))
+            }
+            ("POST", ["daws", d, "follow"]) => {
+                let daw = self.daw_of(d)?;
+                self.pinned.lock().remove(&daw.id);
+                Ok(json!({}))
+            }
             ("POST", ["daws", d]) => self.daw_post(&*self.daw_of(d)?, body),
             ("DELETE", ["daws", d]) => {
                 if self.remove_daw(parse_id(d)?) {
@@ -496,8 +522,26 @@ fn daw_json(d: &Daw) -> Value {
             })
         })
         .collect();
+    // The session this DAW is in, as its instances see it: the first one that's a
+    // member, else the first that's joining one.
+    let session = {
+        let rooms: Vec<(crate::shared::RoomView, String)> = m
+            .tracks
+            .iter()
+            .flat_map(|t| t.plugins.iter())
+            .filter_map(|p| p.shared.snapshot.lock().room.clone().map(|r| (r, p.config.read().relay.clone())))
+            .collect();
+        rooms.iter().find(|(r, _)| r.is_member).or(rooms.first()).map(|(r, relay)| {
+            json!({
+                "name": r.name, "short_id": r.short_id, "status": r.status, "is_member": r.is_member, "is_host": r.is_host,
+                "invite_link": r.invite_link, "code": r.code, "relay": relay,
+                "members": r.members.iter().map(|x| json!({"name": x.name, "id": farwire::crdt::short_id(&x.actor), "is_me": x.is_me, "via": x.via})).collect::<Vec<_>>(),
+            })
+        })
+    };
     json!({
         "id": d.id, "name": *d.name.lock(), "person": d.person, "rate": d.rate, "block": d.block,
+        "identity": d.identity_short(), "session": session,
         "relay": d.relay(),
         "playing": d.playing.load(Ordering::Relaxed),
         "pos_secs": d.pos.load(Ordering::Relaxed) as f64 / d.rate as f64,
@@ -700,4 +744,50 @@ mod tests {
         app.remove_daw(ana.id);
         app.remove_daw(ben.id);
     }
+
+    /// A plugin in a real DAW shows its session's invite link; pasting it into a DAW
+    /// in the mixer puts that DAW in the same session, and the mixer shows the same
+    /// session ID and code the plugin does.
+    #[test]
+    fn a_daw_joins_the_session_a_plugin_shows() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let relay = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || farwire::net::run_relay(listener, None));
+
+        let app = App::new(relay, 48_000, 256);
+        let ana = app.add_starter_daw();
+        let ben = app.add_starter_daw();
+        // Ana stands in for the plugin in your DAW: she starts a session.
+        first_plugin(&ana, |p| p.shared.send(Cmd::CreateRoom("Mike's session".into())));
+        let mut link = None;
+        wait("Ana's session is up", 15, || {
+            link = first_plugin(&ana, |p| p.shared.snapshot.lock().room.as_ref().filter(|r| r.is_member).and_then(|r| r.invite_link.clone()));
+            link.is_some()
+        });
+        let link = link.unwrap();
+
+        let ben_id = ben.id.to_string();
+        assert!(app.route("POST", &["daws", &ben_id, "join"], &json!({"link": "not a link"})).is_err(), "nonsense is refused");
+        app.route("POST", &["daws", &ben_id, "join"], &json!({ "link": link })).unwrap();
+
+        let daw_state = |id: u32| app.state()["daws"].as_array().unwrap().iter().find(|d| d["id"] == id).unwrap().clone();
+        wait("every instance in Ben's DAW is in Ana's session", 20, || {
+            let m = ben.mixer.lock();
+            m.tracks.iter().flat_map(|t| t.plugins.iter()).all(|p| p.shared.snapshot.lock().room.as_ref().map_or(false, |r| r.is_member && r.name == "Mike's session"))
+        });
+        let (a, b) = (daw_state(ana.id), daw_state(ben.id));
+        assert_eq!(a["session"]["short_id"], b["session"]["short_id"], "both show the same session ID");
+        assert!(b["session"]["short_id"].as_str().unwrap().len() >= 8);
+        assert_eq!(b["identity"].as_str().unwrap().len(), 8, "Ben's DAW shows its ID");
+        assert_ne!(a["identity"], b["identity"]);
+        assert_eq!(b["pinned"], json!(link), "Ben's DAW remembers it was connected by hand");
+        wait("the mixer lists Ana by her ID in Ben's session", 10, || {
+            let b = daw_state(ben.id);
+            b["session"]["members"].as_array().unwrap().iter().any(|m| m["id"] == a["identity"])
+        });
+
+        app.route("POST", &["daws", &ben_id, "follow"], &json!({})).unwrap();
+        assert!(daw_state(ben.id)["pinned"].is_null());
+    }
+
 }

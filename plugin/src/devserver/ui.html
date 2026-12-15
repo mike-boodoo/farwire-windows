@@ -32,6 +32,14 @@ code { background: #121418; padding: 1px 5px; border-radius: 3px; word-break: br
 .daw > header { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .daw > header .title { font-weight: 600; font-size: 14px; background: transparent; border-color: transparent; width: 200px; }
 .daw > header .title:focus { border-color: var(--line); }
+.sess { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; background: #1a1e24; }
+.sess .dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; background: #777; }
+.sess .dot.ok { background: #5ac878; } .sess .dot.wait { background: #e6aa3c; }
+.sess code { background: #0f1115; padding: 2px 6px; border-radius: 4px; }
+.sess code.big { font-size: 15px; font-weight: 600; letter-spacing: .5px; }
+.sess code.link { max-width: 340px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: inline-block; vertical-align: middle; }
+.sess .sep { width: 1px; height: 18px; background: var(--line); }
+.sess input.in-daw-join { width: 300px; }
 .transport { display: flex; align-items: center; gap: 6px; padding: 6px 10px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
 .time { font: 600 16px/1 ui-monospace, Menlo, Consolas, monospace; min-width: 92px; padding: 0 6px; }
 .mixer { display: flex; gap: 6px; padding: 10px; overflow-x: auto; align-items: stretch; }
@@ -170,6 +178,30 @@ function render() {
   morph(document.getElementById("app"), next);
 }
 
+// The session this DAW is in, with the identifiers a plugin shows, and a box to put
+// this DAW in the session your plugin is in (paste the plugin's invite link or code).
+function sessionBar(d) {
+  const s = d.session;
+  const people = s ? s.members.map(m => `<span title="${esc(m.via)}">${esc(m.name)} <code>${esc(m.id)}</code>${m.is_me ? " <span class=dim>(this DAW)</span>" : ""}</span>`).join(" ") : "";
+  const info = s
+    ? `<span class="dot ${s.is_member ? "ok" : "wait"}"></span><b>${esc(s.name || "Untitled session")}</b>
+       <code title="Session ID: the same one your plugin shows next to the session name">#${esc(s.short_id)}</code>
+       <span class="dim">${esc(s.status)}</span>
+       ${s.code ? `<span class="sep"></span><span class="dim">Code</span><code class="big">${esc(s.code)}</code><button data-act="copy" data-v="${esc(s.code)}">Copy</button>` : ""}
+       ${s.invite_link ? `<span class="sep"></span><span class="dim">Invite link</span><code class="link" title="${esc(s.invite_link)}">${esc(s.invite_link)}</code><button data-act="copy" data-v="${esc(s.invite_link)}">Copy</button>` : ""}
+       <span class="sep"></span><span class="dim">Relay</span><code>${esc(s.relay)}</code>
+       ${people ? `<span class="sep"></span><span class="dim">People</span>${people}` : ""}`
+    : `<span class="dot"></span><span class="dim">Not in a session</span>`;
+  return `<div class="sess" data-key="sess">
+    ${info}
+    <span class="sep"></span><span class="dim">This DAW's ID</span><code title="The identity every farwire instance in this DAW signs with">${esc(d.identity)}</code>
+    <span style="flex:1"></span>
+    <input data-free data-enter="daw-join" class="in-daw-join" placeholder="Paste your plugin's invite link or code">
+    <button data-act="daw-join" title="Put every farwire instance in this DAW in that session">Connect</button>
+    ${d.pinned ? `<button data-act="daw-follow" title="Go back to following the session your DAW's plugin is in">Follow my DAW</button>` : ""}
+  </div>`;
+}
+
 function dawCard(d) {
   const listening = !!listeners[d.id];
   let open = null;
@@ -182,6 +214,7 @@ function dawCard(d) {
     <button data-act="listen" class="${on(listening)}" title="Hear this DAW's master bus in the browser">${listening ? "Listening" : "Listen"}</button>
     <button data-act="remove-daw" title="Remove this DAW and its farwire instances">✕</button>
   </header>
+  ${sessionBar(d)}
   <div class="transport">
     <button data-act="rewind" title="Back to the start">⏮</button>
     <button data-act="play" class="${on(d.playing)}">▶ Play</button>
@@ -386,6 +419,8 @@ const acts = {
   "join": (el, i) => { const f = field(el, ".in-join"); const link = f.value.trim(); if (!link) return; f.value = ""; return plug(i, { cmd: { do: "join", link } }); },
   "rename": (el, i) => { const f = field(el, ".in-rename"); const name = f.value.trim(); if (!name) return; f.value = ""; return plug(i, { cmd: { do: "rename_own", name } }); },
   "cmd": (el, i) => plug(i, { cmd: { do: el.dataset.do, actor: el.dataset.actor, fx: el.dataset.fx, kind: el.dataset.kind } }),
+  "daw-join": (el, i) => { const f = el.closest(".sess").querySelector(".in-daw-join"); const link = f.value.trim(); if (!link) return; f.value = ""; return api("POST", `/daws/${i.d}/join`, { link }).then(() => toast("Connecting…")); },
+  "daw-follow": (el, i) => api("POST", `/daws/${i.d}/follow`, {}),
   "copy": el => navigator.clipboard?.writeText(el.dataset.v).then(() => toast("Copied")),
 };
 

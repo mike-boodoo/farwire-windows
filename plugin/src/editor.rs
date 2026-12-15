@@ -29,6 +29,9 @@ struct Ui {
     seen_name: String,
     feature_server: String,
     feature_token: String,
+    /// The public relay box, and what saving it said.
+    public_relay: String,
+    public_note: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
@@ -62,6 +65,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         seen_name: String::new(),
         feature_server: String::new(),
         feature_token: String::new(),
+        public_relay: crate::settings::public_relay().unwrap_or_default(),
+        public_note: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -137,6 +142,15 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                 ui.add(egui::TextEdit::singleline(&mut st.new_room).hint_text("session name").desired_width(220.0));
                 if ui.button("Start a session").clicked() {
                     save_identity(st);
+                    {
+                        // No relay yet: the dev environment's (it knows who can join), or the public one.
+                        let mut c = st.params.config.write();
+                        if c.relay.trim().is_empty() {
+                            if let Some(r) = crate::devenv::running().map(|d| d.session_relay()).or_else(crate::settings::public_relay) {
+                                c.relay = r;
+                            }
+                        }
+                    }
                     st.shared.send(Cmd::CreateRoom(st.new_room.trim().to_string()));
                 }
             });
@@ -169,8 +183,11 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                 ui.end_row();
                 ui.label(RichText::new("Relay").weak());
                 let relay = st.params.config.read().relay.clone();
-                let local = crate::devenv::running().map_or(false, |d| d.is_local(&relay));
-                ui.label(RichText::new(if local { format!("{relay} (this computer)") } else { relay }).monospace());
+                ui.label(RichText::new(format!("{relay}{}", match reach(&relay) {
+                    Reach::ThisComputer => " (this computer only)",
+                    Reach::Network => " (your network)",
+                    Reach::Anywhere => "",
+                })).monospace());
                 ui.end_row();
                 if let Some(link) = &room.invite_link {
                     ui.label(RichText::new("Invite link").weak());
@@ -187,7 +204,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                     ui.horizontal(|ui| {
                         ui.label(RichText::new(code).monospace().strong().size(15.0));
                         if room.is_host && ui.small_button("Copy").on_hover_text("Copies a short link with the code; people joining with it wait for you to let them in").clicked() {
-                            ui.ctx().copy_text(format!("farwire://{}/c/{code}", st.params.config.read().relay.trim()));
+                            ui.ctx().copy_text(farwire::room::code_link(st.params.config.read().relay.trim(), code));
                         }
                     });
                     ui.end_row();
@@ -198,6 +215,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                         ui.horizontal(|ui| {
                             status_dot(ui, if m.is_me { GREEN } else { Color32::from_rgb(120, 160, 230) });
                             ui.label(RichText::new(&m.name).strong());
+                            ui.label(RichText::new(farwire::crdt::short_id(&m.actor)).monospace().weak())
+                                .on_hover_text("This producer's ID; the virtual mixer shows the same one");
                             ui.label(RichText::new(if m.is_me { format!("you · {}", m.via) } else { m.via.to_string() }).weak());
                             if room.is_host && !m.is_me && ui.small_button("Remove").clicked() {
                                 st.shared.send(Cmd::RemoveMember(m.actor));
@@ -234,6 +253,21 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             if !room.removed.is_empty() {
                 ui.label(RichText::new(format!("Removed: {}", room.removed.join(", "))).weak());
             }
+            let relay = st.params.config.read().relay.clone();
+            let dev_session = crate::devenv::running().map_or(false, |d| d.is_local(&relay));
+            match reach(&relay) {
+                Reach::ThisComputer => {
+                    ui.label(RichText::new(if dev_session {
+                        "Only DAWs on this computer can join. To play with someone on another computer, choose who can join under Development environment."
+                    } else {
+                        "Only DAWs on this computer can join: the relay is on this computer."
+                    }).color(AMBER));
+                }
+                Reach::Network => {
+                    ui.label(RichText::new("Computers on your network can join. Someone elsewhere needs a public relay (Development environment, \u{201c}Anyone\u{201d}).").weak());
+                }
+                Reach::Anywhere => {}
+            }
             ui.horizontal(|ui| {
                 if ui.button(if snap.connected { "Reconnect" } else { "Retry now" }).clicked() {
                     save_identity(st);
@@ -259,7 +293,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             ui.end_row();
             ui.label("Relay");
             ui.horizontal(|ui| {
-                if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447").desired_width(200.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447, tls://host or wss://host").desired_width(200.0)).changed() {
                     st.seen_relay = st.relay.trim().to_string();
                     params.config.write().relay = st.seen_relay.clone();
                 }
@@ -271,6 +305,9 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                     }
                 }
             });
+            ui.end_row();
+            ui.label("Public relay");
+            public_relay_box(ui, st);
             ui.end_row();
             ui.label("Feature server");
             if ui
@@ -525,12 +562,76 @@ fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &cra
         ui.label(RichText::new("Finished takes play in time with the DAW transport").weak());
     }
     if midi {
-        ui.label(RichText::new("Route this plugin's MIDI output to an instrument track").weak());
+        let notes = [st.shared.midi_notes[0].load(Ordering::Relaxed), st.shared.midi_notes[1].load(Ordering::Relaxed)];
+        let down: Vec<u8> = (0u8..128).filter(|n| notes[(n / 64) as usize] & (1 << (n % 64)) != 0).collect();
+        ui.horizontal(|ui| {
+            status_dot(ui, if down.is_empty() { Color32::GRAY } else { GREEN });
+            ui.label(if down.is_empty() {
+                RichText::new("No keys down").weak()
+            } else {
+                RichText::new(format!("Playing {}", down.iter().map(|n| note_name(*n)).collect::<Vec<_>>().join(" "))).color(GREEN).strong()
+            });
+        });
+        keyboard(ui, notes);
+        let synth = params.preview_synth.value();
+        if ui
+            .checkbox(&mut synth.clone(), "Hear it on farwire's built-in synth")
+            .on_hover_text("Plays the notes into this track's audio. Turn it off once this plugin's MIDI output drives an instrument in your DAW.")
+            .clicked()
+        {
+            setter.begin_set_parameter(&params.preview_synth);
+            setter.set_parameter(&params.preview_synth, !synth);
+            setter.end_set_parameter(&params.preview_synth);
+        }
+        ui.label(
+            RichText::new(if synth {
+                "Or route this plugin's MIDI output to an instrument track (not every DAW can)"
+            } else {
+                "Route this plugin's MIDI output to an instrument track"
+            })
+            .weak(),
+        );
         midi_dropped(ui, st);
     }
     let underruns = st.shared.underruns.load(Ordering::Relaxed);
     if underruns > 0 {
         ui.label(RichText::new(format!("{underruns} live dropouts; raise the jitter buffer if this keeps climbing")).color(AMBER));
+    }
+}
+
+fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[(n % 12) as usize], n as i32 / 12 - 1)
+}
+
+/// A piano keyboard, C1 to C7, with the keys in `down` (bits, as `Shared::midi_notes`) lit.
+fn keyboard(ui: &mut egui::Ui, down: [u64; 2]) {
+    let is_down = |n: u8| down[(n / 64) as usize] & (1 << (n % 64)) != 0;
+    let (lo, hi) = (24u8, 96u8);
+    let black = |n: u8| matches!(n % 12, 1 | 3 | 6 | 8 | 10);
+    let whites = (lo..=hi).filter(|n| !black(*n)).count() as f32;
+    let width = ui.available_width().min(500.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 46.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let w = rect.width() / whites;
+    let lit = Color32::from_rgb(90, 200, 120);
+    let mut x = rect.left();
+    let mut white_x = Vec::new();
+    for n in lo..=hi {
+        if black(n) {
+            continue;
+        }
+        let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w - 1.0, rect.height()));
+        p.rect_filled(r, 1.0, if is_down(n) { lit } else { Color32::from_gray(225) });
+        white_x.push((n, x));
+        x += w;
+    }
+    for &(n, x) in &white_x {
+        let b = n + 1;
+        if b <= hi && black(b) {
+            let r = egui::Rect::from_min_size(egui::pos2(x + w * 0.65, rect.top()), egui::vec2(w * 0.7, rect.height() * 0.6));
+            p.rect_filled(r, 1.0, if is_down(b) { Color32::from_rgb(60, 150, 90) } else { Color32::from_gray(30) });
+        }
     }
 }
 
@@ -567,8 +668,34 @@ fn draw_dev_env(ui: &mut egui::Ui, st: &mut Ui, snap: &crate::shared::Snapshot) 
         ui.horizontal(|ui| {
             status_dot(ui, GREEN);
             ui.label("Running on this computer");
-            ui.label(RichText::new(format!("relay {}", dev.relay)).weak().monospace());
+            ui.label(RichText::new(format!("relay {}", dev.session_relay())).weak().monospace());
         });
+        ui.horizontal(|ui| {
+            ui.label("Who can join:");
+            let now = dev.share();
+            let busy = dev.share_busy();
+            for share in crate::devenv::Share::ALL {
+                let hint = match share {
+                    crate::devenv::Share::ThisComputer => "Only DAWs on this computer",
+                    crate::devenv::Share::Network => "Computers on the same network (home, studio) join this computer directly; no server needed",
+                    crate::devenv::Share::Internet => "Anyone with the invite, anywhere: the session moves to the public relay",
+                };
+                let clicked = ui.add_enabled_ui(!busy, |ui| ui.selectable_label(now == share, share.label()).on_hover_text(hint).clicked()).inner;
+                if clicked && now != share {
+                    dev.set_share(share);
+                }
+            }
+        });
+        let status = dev.share_status();
+        if !status.is_empty() {
+            ui.label(RichText::new(status).weak());
+        }
+        if dev.share() == crate::devenv::Share::Internet || crate::settings::public_relay().is_none() {
+            ui.horizontal(|ui| {
+                ui.label("Public relay:");
+                public_relay_box(ui, st);
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("Virtual mixer:");
             let link = ui
@@ -618,6 +745,78 @@ fn draw_dev_env(ui: &mut egui::Ui, st: &mut Ui, snap: &crate::shared::Snapshot) 
         }
     });
 }
+
+/// Who can reach a relay at this address.
+enum Reach {
+    ThisComputer,
+    Network,
+    Anywhere,
+}
+
+fn reach(relay: &str) -> Reach {
+    match farwire::net::RelayAddr::parse(relay) {
+        Ok(a) if a.is_loopback() => Reach::ThisComputer,
+        Ok(a) if a.is_private() => Reach::Network,
+        _ => Reach::Anywhere,
+    }
+}
+
+/// The public relay for this computer: a relay every DAW can reach (`tls://relay.example.com`).
+fn public_relay_box(ui: &mut egui::Ui, st: &mut Ui) {
+    ui.vertical(|ui| {
+        ui.horizontal(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut st.public_relay).hint_text("wss://relay.onrender.com").desired_width(200.0))
+                .on_hover_text("A relay every DAW can reach, for sessions with people on other computers. Saved for every farwire on this computer.");
+            if ui.small_button("Paste").clicked() {
+                if let Some(text) = read_clipboard() {
+                    st.public_relay = text.trim().to_string();
+                }
+            }
+            if ui.small_button("Save").clicked() {
+                let text = st.public_relay.trim().to_string();
+                st.public_note = if text.is_empty() {
+                    crate::settings::update(|s| s.public_relay.clear());
+                    "Cleared.".into()
+                } else {
+                    match farwire::net::RelayAddr::parse(&text) {
+                        Ok(addr) => {
+                            let addr = addr.to_string();
+                            st.public_relay = addr.clone();
+                            if crate::settings::update(|s| s.public_relay = addr.clone()) {
+                                // Check it answers without holding up the window.
+                                let note = Arc::new(parking_lot::Mutex::new(String::new()));
+                                let (n, a) = (note.clone(), addr.clone());
+                                std::thread::spawn(move || {
+                                    *n.lock() = match farwire::net::Client::ping(&a) {
+                                        Ok(t) => format!("Saved. {a} answers ({} ms).", t.as_millis()),
+                                        Err(e) => format!("Saved, but {a} doesn't answer yet: {e}"),
+                                    };
+                                });
+                                PENDING_NOTE.lock().replace(note);
+                                format!("Saved. Checking {addr}…")
+                            } else {
+                                "Couldn't save the setting.".into()
+                            }
+                        }
+                        Err(e) => e,
+                    }
+                };
+            }
+        });
+        if let Some(n) = PENDING_NOTE.lock().as_ref() {
+            let text = n.lock().clone();
+            if !text.is_empty() {
+                st.public_note = text;
+            }
+        }
+        if !st.public_note.is_empty() {
+            ui.label(RichText::new(&st.public_note).weak());
+        }
+    });
+}
+
+/// The answer to the last public relay check, when it comes.
+static PENDING_NOTE: parking_lot::Mutex<Option<Arc<parking_lot::Mutex<String>>>> = parking_lot::Mutex::new(None);
 
 fn read_clipboard() -> Option<String> {
     use copypasta::ClipboardProvider;

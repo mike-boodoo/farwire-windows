@@ -1,5 +1,5 @@
-//! A small polyphonic instrument, so the MIDI going through a virtual DAW can be
-//! heard: an electric-piano-ish tone with a fast attack, a slow fade while held,
+//! A small polyphonic instrument, so remote MIDI can be heard without routing it
+//! anywhere: in a virtual DAW, and in the plugin's Receive MIDI mode. It sounds like an electric-piano-ish tone with a fast attack, a slow fade while held,
 //! and the sustain pedal. It plays whatever MIDI leaves a track's inserts.
 
 use crate::shared::MidiMsg;
@@ -47,6 +47,22 @@ impl Synth {
             at = t;
         }
         self.play(l, r, at, n, rate);
+    }
+
+    /// The notes sounding with the key down or held by the pedal, as bits: note `n`
+    /// is bit `n % 64` of word `n / 64`. Allocation-free, for the audio thread.
+    pub fn held_mask(&self) -> [u64; 2] {
+        let mut m = [0u64; 2];
+        for v in self.voices.iter().filter(|v| v.active && (v.held || v.sustained)) {
+            m[(v.note / 64) as usize & 1] |= 1 << (v.note % 64);
+        }
+        m
+    }
+
+    /// Lets every note go at once, as when the plugin leaves Receive MIDI mode.
+    pub fn silence(&mut self) {
+        self.voices = [Voice::default(); VOICES];
+        self.pedal = [false; 16];
     }
 
     /// Notes sounding with the key down or held by the pedal, low to high.
