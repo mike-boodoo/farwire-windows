@@ -119,7 +119,7 @@ fn a_remote_keyboard_plays_this_daws_instrument_live_then_from_the_take() {
     for k in 0..200 {
         let input: Vec<MidiMsg> = script.iter().filter(|(blk, _, _)| *blk == k).map(|(_, t, d)| msg(*t, *d)).collect();
         let mut buf = vec![0.0f32; BLOCK];
-        let info = BlockInfo { mode: Mode::SendMidi, record: true, playing: false, pos: Some(start_pos), jitter_samples: 0, input_thru: false };
+        let info = BlockInfo { mode: Mode::SendMidi, record: true, playing: false, pos: Some(start_pos), jitter_samples: 0, input_thru: false, preview: false };
         a_out.clear();
         let before = allocs();
         a.rt.process(&mut [&mut buf[..]], &info, &gains, &input, &mut a_out);
@@ -130,7 +130,7 @@ fn a_remote_keyboard_plays_this_daws_instrument_live_then_from_the_take() {
         b.engine.tick();
 
         let mut out = vec![0.0f32; bn];
-        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 11025, input_thru: false };
+        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 11025, input_thru: false, preview: false };
         b_out.clear();
         let before = allocs();
         b.rt.process(&mut [&mut out[..]], &info, &gains[..bn], &[], &mut b_out);
@@ -151,7 +151,7 @@ fn a_remote_keyboard_plays_this_daws_instrument_live_then_from_the_take() {
 
     // Ana disarms with E still down. Ben's E is released rather than left hanging.
     let mut buf = vec![0.0f32; BLOCK];
-    let info = BlockInfo { mode: Mode::SendMidi, record: false, playing: false, pos: Some(start_pos), jitter_samples: 0, input_thru: false };
+    let info = BlockInfo { mode: Mode::SendMidi, record: false, playing: false, pos: Some(start_pos), jitter_samples: 0, input_thru: false, preview: false };
     a.rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut a_out);
     // Keep Ben's audio thread running while the engines catch up.
     let mut released = false;
@@ -160,7 +160,7 @@ fn a_remote_keyboard_plays_this_daws_instrument_live_then_from_the_take() {
         a.engine.tick();
         b.engine.tick();
         let mut out = vec![0.0f32; bn];
-        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 11025, input_thru: false };
+        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 11025, input_thru: false, preview: false };
         b_out.clear();
         b.rt.process(&mut [&mut out[..]], &info, &gains[..bn], &[], &mut b_out);
         released |= b_out.as_slice().iter().any(|m| m.data == [0x80, 64, 0]);
@@ -190,7 +190,7 @@ fn a_remote_keyboard_plays_this_daws_instrument_live_then_from_the_take() {
     let mut pos = clip.start - 1000;
     while pos < clip.start + clip.events.last().unwrap().at as i64 + 1000 {
         let mut out = vec![0.0f32; BLOCK];
-        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: true, pos: Some(pos), jitter_samples: 11025, input_thru: false };
+        let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: true, pos: Some(pos), jitter_samples: 11025, input_thru: false, preview: false };
         b_out.clear();
         let before = allocs();
         b.rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut b_out);
@@ -232,7 +232,7 @@ fn jumping_the_transport_releases_notes_from_a_take() {
     let gains = vec![1.0f32; BLOCK];
     let mut out = new_midi_out();
     let mut buf = vec![0.0f32; BLOCK];
-    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: true, pos: Some(1000), jitter_samples: 0, input_thru: false };
+    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: true, pos: Some(1000), jitter_samples: 0, input_thru: false, preview: false };
     rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut out);
     assert_eq!(out.as_slice(), &[msg(100, [0x90, 60, 100])]);
 
@@ -262,7 +262,7 @@ fn receive_midi_keeps_local_midi_out_unless_asked_and_switching_away_releases() 
     let local = [msg(3, [0x90, 40, 50])];
 
     tx.push(LiveMidi::Event { at: 0, data: [0x90, 72, 90] }).unwrap();
-    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 10, input_thru: false };
+    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 10, input_thru: false, preview: false };
     rt.process(&mut [&mut buf[..]], &info, &gains, &local, &mut out);
     assert_eq!(out.as_slice(), &[msg(10, [0x90, 72, 90])], "remote note after the jitter buffer; local MIDI held back");
 
@@ -285,7 +285,7 @@ fn live_midi_keeps_its_spacing_and_reanchors_after_a_pause() {
     let gains = vec![1.0f32; BLOCK];
     let mut out = new_midi_out();
     let mut buf = vec![0.0f32; BLOCK];
-    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 300, input_thru: false };
+    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: false, pos: None, jitter_samples: 300, input_thru: false, preview: false };
     let mut heard = Vec::new();
     let clock = Cell::new(0i64);
     let mut run = |rt: &mut RtState, blocks: usize, heard: &mut Vec<(i64, [u8; 3])>| {

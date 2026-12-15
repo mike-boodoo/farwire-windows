@@ -129,7 +129,7 @@ fn send_and_receive_through_a_relay() {
         // A's audio thread: stereo input, record armed, transport playing.
         let mut l = block.to_vec();
         let mut r = block.to_vec();
-        let info = BlockInfo { mode: Mode::Send, record: true, playing: true, pos: Some(start_pos + (k * BLOCK) as i64), jitter_samples: 0, input_thru: false };
+        let info = BlockInfo { mode: Mode::Send, record: true, playing: true, pos: Some(start_pos + (k * BLOCK) as i64), jitter_samples: 0, input_thru: false, preview: false };
         let before = allocs();
         a.rt.process(&mut [&mut l[..], &mut r[..]], &info, &gains[..block.len()], &[], &mut mo);
         rt_allocs += allocs() - before;
@@ -156,7 +156,7 @@ fn send_and_receive_through_a_relay() {
         let bn = (BLOCK as f32 * 44_100.0 / 48_000.0) as usize;
         let mut out_l = vec![0.0f32; bn];
         let mut out_r = vec![0.0f32; bn];
-        let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 441, input_thru: false };
+        let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 441, input_thru: false, preview: false };
         let before = allocs();
         b.rt.process(&mut [&mut out_l[..], &mut out_r[..]], &info, &gains[..bn], &[], &mut mo);
         rt_allocs += allocs() - before;
@@ -167,7 +167,7 @@ fn send_and_receive_through_a_relay() {
 
     // A stops recording (record param off).
     let mut l = vec![0.0f32; BLOCK];
-    let info = BlockInfo { mode: Mode::Send, record: false, playing: true, pos: Some(0), jitter_samples: 0, input_thru: false };
+    let info = BlockInfo { mode: Mode::Send, record: false, playing: true, pos: Some(0), jitter_samples: 0, input_thru: false, preview: false };
     a.rt.process(&mut [&mut l[..]], &info, &gains, &[], &mut mo);
 
     tick_until(&mut [&mut a, &mut b], "B has the finished take, lossless", |i| {
@@ -197,7 +197,7 @@ fn send_and_receive_through_a_relay() {
     let mut pos = clip.start - 1000;
     while pos < clip.start + clip.samples.len() as i64 + 1000 {
         let mut out = vec![0.0f32; BLOCK];
-        let info = BlockInfo { mode: Mode::Receive, record: false, playing: true, pos: Some(pos), jitter_samples: 441, input_thru: false };
+        let info = BlockInfo { mode: Mode::Receive, record: false, playing: true, pos: Some(pos), jitter_samples: 441, input_thru: false, preview: false };
         let before = allocs();
         b.rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
         assert_eq!(allocs() - before, 0);
@@ -274,7 +274,7 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
     }
     let gains = vec![0.5f32; BLOCK];
     let mut out = vec![0.25f32; BLOCK];
-    let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 100, input_thru: true };
+    let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 100, input_thru: true, preview: false };
     rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6), "0.25 input + 0.5 live * 0.5 gain");
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "catching up after a burst must not underrun");
@@ -297,7 +297,7 @@ fn jitter_buffer_waits_then_recovers_from_underrun() {
     let mut mo = farwire_plugin::host::new_midi_out();
     shared.live_active.store(true, Ordering::Release);
     let gains = vec![1.0f32; BLOCK];
-    let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 1000, input_thru: false };
+    let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 1000, input_thru: false, preview: false };
 
     for _ in 0..600 {
         live_tx.push(1.0).unwrap();
@@ -331,7 +331,7 @@ fn recording_waits_for_the_transport_and_survives_a_full_ring() {
     let mut buf = vec![0.1f32; BLOCK];
 
     // Armed but stopped: nothing is recorded.
-    let info = BlockInfo { mode: Mode::Send, record: true, playing: false, pos: Some(0), jitter_samples: 0, input_thru: false };
+    let info = BlockInfo { mode: Mode::Send, record: true, playing: false, pos: Some(0), jitter_samples: 0, input_thru: false, preview: false };
     rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut mo);
     assert!(from_rt.pop().is_err());
 

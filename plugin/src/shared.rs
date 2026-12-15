@@ -331,6 +331,8 @@ pub struct Shared {
     pub live_midi_active: AtomicBool,
     /// MIDI messages that could not be passed on (a full ring or output buffer).
     pub midi_dropped: AtomicU64,
+    /// Receive MIDI: the keys down right now, as bits (note `n` is bit `n % 64` of word `n / 64`).
+    pub midi_notes: [AtomicU64; 2],
     pub recording: AtomicBool,
     /// Audio chunks the audio thread could not hand to the network thread.
     pub dropped: AtomicU64,

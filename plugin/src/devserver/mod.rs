@@ -4,7 +4,6 @@
 
 pub mod api;
 pub mod daw;
-pub mod synth;
 
 use api::App;
 use serde_json::{json, Value};

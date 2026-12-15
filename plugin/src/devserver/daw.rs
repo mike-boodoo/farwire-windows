@@ -11,7 +11,7 @@
 //! end plays the track's instrument, if it has one.
 
 use farwire::crdt::Identity;
-use super::synth::Synth;
+use crate::synth::Synth;
 use crate::host::{new_midi_out, Running};
 use crate::rt::BlockInfo;
 use crate::shared::{Config, MidiBuf, Mode, Shared};
@@ -256,6 +256,23 @@ impl Daw {
     }
 
     /// Stops the driver. The tracks, and the farwire instances on them, go when the last reference does.
+    /// This producer's identity, as the session lists it: what every farwire instance
+    /// in this DAW signs with.
+    pub fn identity_short(&self) -> String {
+        farwire::crdt::short_id(&Identity::from_secret(&self.secret).actor())
+    }
+
+    /// Every farwire instance in this DAW joins the session behind an invite link or
+    /// code (one a plugin in a real DAW shows), leaving whatever session it was in.
+    pub fn join_all(&self, link: &str) {
+        for t in self.mixer.lock().tracks.iter() {
+            for p in &t.plugins {
+                p.config.write().clear_channels();
+                p.shared.send(crate::shared::Cmd::Join(link.to_string()));
+            }
+        }
+    }
+
     pub fn shut_down(&self) {
         self.stop.store(true, Ordering::Relaxed);
         self.mixer.lock().tracks.clear();
@@ -381,6 +398,8 @@ impl Daw {
                     pos: Some(pos),
                     jitter_samples: (p.params.jitter_ms.load(Ordering::Relaxed) as u64 * rate as u64 / 1000) as usize,
                     input_thru: p.params.input_thru.load(Ordering::Relaxed),
+                    // The track's Instrument plays what comes out, as in a DAW.
+                    preview: false,
                 };
                 let g = db_to_gain(p.params.monitor_db.get());
                 p.gains[..n].fill(g);

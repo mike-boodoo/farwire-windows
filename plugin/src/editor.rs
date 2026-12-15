@@ -198,6 +198,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                         ui.horizontal(|ui| {
                             status_dot(ui, if m.is_me { GREEN } else { Color32::from_rgb(120, 160, 230) });
                             ui.label(RichText::new(&m.name).strong());
+                            ui.label(RichText::new(farwire::crdt::short_id(&m.actor)).monospace().weak())
+                                .on_hover_text("This producer's ID; the virtual mixer shows the same one");
                             ui.label(RichText::new(if m.is_me { format!("you · {}", m.via) } else { m.via.to_string() }).weak());
                             if room.is_host && !m.is_me && ui.small_button("Remove").clicked() {
                                 st.shared.send(Cmd::RemoveMember(m.actor));
@@ -525,12 +527,76 @@ fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &cra
         ui.label(RichText::new("Finished takes play in time with the DAW transport").weak());
     }
     if midi {
-        ui.label(RichText::new("Route this plugin's MIDI output to an instrument track").weak());
+        let notes = [st.shared.midi_notes[0].load(Ordering::Relaxed), st.shared.midi_notes[1].load(Ordering::Relaxed)];
+        let down: Vec<u8> = (0u8..128).filter(|n| notes[(n / 64) as usize] & (1 << (n % 64)) != 0).collect();
+        ui.horizontal(|ui| {
+            status_dot(ui, if down.is_empty() { Color32::GRAY } else { GREEN });
+            ui.label(if down.is_empty() {
+                RichText::new("No keys down").weak()
+            } else {
+                RichText::new(format!("Playing {}", down.iter().map(|n| note_name(*n)).collect::<Vec<_>>().join(" "))).color(GREEN).strong()
+            });
+        });
+        keyboard(ui, notes);
+        let synth = params.preview_synth.value();
+        if ui
+            .checkbox(&mut synth.clone(), "Hear it on farwire's built-in synth")
+            .on_hover_text("Plays the notes into this track's audio. Turn it off once this plugin's MIDI output drives an instrument in your DAW.")
+            .clicked()
+        {
+            setter.begin_set_parameter(&params.preview_synth);
+            setter.set_parameter(&params.preview_synth, !synth);
+            setter.end_set_parameter(&params.preview_synth);
+        }
+        ui.label(
+            RichText::new(if synth {
+                "Or route this plugin's MIDI output to an instrument track (not every DAW can)"
+            } else {
+                "Route this plugin's MIDI output to an instrument track"
+            })
+            .weak(),
+        );
         midi_dropped(ui, st);
     }
     let underruns = st.shared.underruns.load(Ordering::Relaxed);
     if underruns > 0 {
         ui.label(RichText::new(format!("{underruns} live dropouts; raise the jitter buffer if this keeps climbing")).color(AMBER));
+    }
+}
+
+fn note_name(n: u8) -> String {
+    const NAMES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    format!("{}{}", NAMES[(n % 12) as usize], n as i32 / 12 - 1)
+}
+
+/// A piano keyboard, C1 to C7, with the keys in `down` (bits, as `Shared::midi_notes`) lit.
+fn keyboard(ui: &mut egui::Ui, down: [u64; 2]) {
+    let is_down = |n: u8| down[(n / 64) as usize] & (1 << (n % 64)) != 0;
+    let (lo, hi) = (24u8, 96u8);
+    let black = |n: u8| matches!(n % 12, 1 | 3 | 6 | 8 | 10);
+    let whites = (lo..=hi).filter(|n| !black(*n)).count() as f32;
+    let width = ui.available_width().min(500.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 46.0), egui::Sense::hover());
+    let p = ui.painter_at(rect);
+    let w = rect.width() / whites;
+    let lit = Color32::from_rgb(90, 200, 120);
+    let mut x = rect.left();
+    let mut white_x = Vec::new();
+    for n in lo..=hi {
+        if black(n) {
+            continue;
+        }
+        let r = egui::Rect::from_min_size(egui::pos2(x, rect.top()), egui::vec2(w - 1.0, rect.height()));
+        p.rect_filled(r, 1.0, if is_down(n) { lit } else { Color32::from_gray(225) });
+        white_x.push((n, x));
+        x += w;
+    }
+    for &(n, x) in &white_x {
+        let b = n + 1;
+        if b <= hi && black(b) {
+            let r = egui::Rect::from_min_size(egui::pos2(x + w * 0.65, rect.top()), egui::vec2(w * 0.7, rect.height() * 0.6));
+            p.rect_filled(r, 1.0, if is_down(b) { Color32::from_rgb(60, 150, 90) } else { Color32::from_gray(30) });
+        }
     }
 }
 

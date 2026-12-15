@@ -54,7 +54,14 @@ struct Instance {
     placed: bool,
     /// When this instance was asked to start the dev session.
     started_session: Option<Instant>,
+    /// The instance's mode, as the DAW has it now.
+    mode: ModeFn,
+    /// The session (room id) and mode it was last given a channel to play in, so a
+    /// channel picked by hand, or none, is left alone after that.
+    picked: Option<(String, Mode)>,
 }
+
+pub type ModeFn = Box<dyn Fn() -> Mode + Send + Sync>;
 
 static ENV: OnceLock<Option<Arc<DevEnv>>> = OnceLock::new();
 
@@ -124,7 +131,9 @@ impl DevEnv {
     /// the project, and `joining` false: nothing like `FARWIRE_JOIN` sent it anywhere)
     /// goes in the dev session. Any other keeps the session it was given, even on a
     /// relay at the dev relay's address.
-    pub fn register(&self, shared: &Arc<Shared>, config: &Arc<RwLock<Config>>, joining: bool) {
+    /// `mode` reads the instance's mode, so a Receive instance in a session on the local
+    /// relay can be given the Virtual DAW's channel to play.
+    pub fn register(&self, shared: &Arc<Shared>, config: &Arc<RwLock<Config>>, joining: bool, mode: ModeFn) {
         let mut list = self.instances.lock();
         list.retain(|i| i.shared.strong_count() > 0);
         if list.iter().any(|i| i.shared.ptr_eq(&Arc::downgrade(shared))) {
@@ -134,7 +143,7 @@ impl DevEnv {
             let c = config.read();
             c.room.trim().is_empty() && c.relay.trim().is_empty()
         };
-        list.push(Instance { shared: Arc::downgrade(shared), config: Arc::downgrade(config), auto, placed: false, started_session: None });
+        list.push(Instance { shared: Arc::downgrade(shared), config: Arc::downgrade(config), auto, placed: false, started_session: None, mode, picked: None });
     }
 
     /// True when `relay` is this environment's relay.
@@ -167,6 +176,42 @@ impl DevEnv {
     fn tick(&self) {
         self.place_instances();
         self.follow_with_virtual_daw();
+        self.pick_channels();
+    }
+
+    /// A Receive or Receive MIDI instance in a session on the local relay with no channel
+    /// to play gets one of its kind, the Virtual DAW's if it has one: so keys played in
+    /// the virtual mixer reach your DAW without picking anything. Once per session and
+    /// mode; after that a choice made in the window stands.
+    fn pick_channels(&self) {
+        let person = self.virtual_daw().map(|d| d.person.clone());
+        let mut list = self.instances.lock();
+        for i in list.iter_mut() {
+            let (Some(shared), Some(config)) = (i.shared.upgrade(), i.config.upgrade()) else { continue };
+            let mode = (i.mode)();
+            if mode.is_send() {
+                continue;
+            }
+            let (room, relay, has) = {
+                let c = config.read();
+                (c.room.clone(), c.relay.clone(), c.channel_for(mode).is_some())
+            };
+            if has || room.is_empty() || !self.is_local(&relay) || i.picked.as_ref() == Some(&(room.clone(), mode)) {
+                continue;
+            }
+            let pick = {
+                let snap = shared.snapshot.lock();
+                if !snap.room.as_ref().map_or(false, |r| r.is_member) {
+                    continue;
+                }
+                let theirs: Vec<_> = snap.channels.iter().filter(|c| !c.mine && c.midi == mode.is_midi()).collect();
+                theirs.iter().find(|c| Some(&c.owner) == person.as_ref()).or(theirs.first()).map(|c| c.id)
+            };
+            if let Some(ch) = pick {
+                config.write().set_channel_for(mode, Some(ch));
+                i.picked = Some((room, mode));
+            }
+        }
     }
 
     /// Puts instances that have no session in the dev session; the first starts it.
@@ -238,6 +283,12 @@ impl DevEnv {
             *mirror = Some((self.add_virtual_daw(), String::new()));
         }
         let (daw, joined) = mirror.as_mut().expect("just set");
+        if let Some(by_hand) = self.app.pinned.lock().get(&daw.id) {
+            // Someone connected it to a session by hand in the mixer. Remember that, so
+            // it comes back to your DAW's session when they let it follow again.
+            *joined = by_hand.clone();
+            return;
+        }
         if *joined == link {
             // Once in, its senders make their channels, so you can pick them right away.
             for t in daw.mixer.lock().tracks.iter() {
@@ -268,6 +319,12 @@ impl DevEnv {
         let _ = daw.add_plugin(t, Mode::Send);
         let k = daw.add_track_with("Keys", Source::Silence, true);
         let _ = daw.add_plugin(k, Mode::SendMidi);
+        // Armed, so the mixer's keyboard plays live to your DAW straight away.
+        if let Some(t) = daw.mixer.lock().tracks.iter().find(|t| t.id == k) {
+            for p in &t.plugins {
+                p.params.record.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
         let r = daw.add_track("From your DAW", Source::Silence);
         let _ = daw.add_plugin(r, Mode::Receive);
         let i = daw.add_track_with("Piano (your MIDI)", Source::Silence, true);

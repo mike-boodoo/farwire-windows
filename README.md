@@ -128,6 +128,23 @@ session with another DAW that has the same plugin. Send from your DAW and its mi
 plays you; arm its tone or play its keyboard and you hear it in yours. Click the link
 in the window to open the mixer.
 
+**Playing the Virtual DAW's keyboard into your DAW.** Its Keys track is armed from the
+start, so the mixer's keyboard (mouse, or A W S E D F… on your computer keyboard) plays
+live into the session. Put farwire on a track in your DAW in **Receive MIDI**. In the
+dev session it picks the Virtual DAW's keyboard by itself. The keys light up on a
+keyboard in the plugin window, and farwire's **built-in synth** plays them on that
+track, so you hear them even in a DAW that doesn't pass a plugin's MIDI output to an
+instrument. Turn the synth off once farwire's MIDI output drives an instrument of your own.
+
+**Identifiers in the mixer.** Each DAW in the mixer has a session bar with the
+session's name and ID (`#c747ae0a`, the same ID the plugin shows next to the session
+name), the invite link and code, the relay, everyone in the session with their
+producer IDs, and the DAW's own ID. The plugin lists the same producer IDs under
+People. To reconnect a DAW in the mixer to your plugin's session, copy the invite link
+or code from the plugin window, paste it into **Connect**, and every farwire instance in
+that DAW joins it. A DAW connected by hand stays in that session; **Follow my DAW**
+lets the Virtual DAW go back to following your plugin.
+
 A session on another relay is a real meeting, and the Virtual DAW stays out of it
 unless you click **Add the virtual DAW to this session**. A project that already names a
 relay or a session keeps it, even when that relay is on `127.0.0.1:7447`. `FARWIRE_DEV=0` in the DAW's environment turns the development
