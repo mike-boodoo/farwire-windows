@@ -223,3 +223,143 @@ fn ping_tells_a_relay_from_something_else() {
     let closed = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().to_string();
     assert!(Client::ping(&closed).is_err());
 }
+
+// ---- relays behind a web host's HTTPS (WebSocket) ----------------------------------
+
+/// A relay taking WebSockets on plain HTTP, as `ws://127.0.0.1:port`.
+fn ws_relay() -> (String, u16) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let relay = Relay::new(None);
+    thread::spawn(move || relay.serve_ws(listener, true));
+    (format!("ws://127.0.0.1:{port}"), port)
+}
+
+/// What a web host does in front of it: TLS from the outside, plain HTTP inside.
+/// Returns `wss://localhost:port`.
+fn behind_https(inner_port: u16) -> String {
+    let (config, pem) = farwire::feature::tls_self_signed(&["localhost".into()]).unwrap();
+    farwire::tls::trust_relay_certificate(&pem).unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    thread::spawn(move || {
+        for outside in listener.incoming().flatten() {
+            let config = config.clone();
+            thread::spawn(move || {
+                let Ok((mut from_client, mut to_client)) = farwire::tls::accept(outside, config) else { return };
+                let inside = std::net::TcpStream::connect(("127.0.0.1", inner_port)).unwrap();
+                let (mut up, mut down) = (inside.try_clone().unwrap(), inside);
+                thread::spawn(move || {
+                    let _ = std::io::copy(&mut from_client, &mut up);
+                    let _ = up.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut down, &mut to_client);
+            });
+        }
+    });
+    format!("wss://localhost:{port}")
+}
+
+#[test]
+fn websocket_addresses_and_links() {
+    let a = RelayAddr::parse("wss://farwire-relay.onrender.com").unwrap();
+    assert_eq!((a.tls, a.ws, a.port), (true, true, 443));
+    assert_eq!(a.to_string(), "wss://farwire-relay.onrender.com");
+    assert_eq!(RelayAddr::parse("ws://127.0.0.1:8080").unwrap().to_string(), "ws://127.0.0.1:8080");
+    assert_eq!(RelayAddr::parse("ws://example.net").unwrap().port, 80);
+    assert!(!same_relay("wss://r.example", "tls://r.example"));
+    let invite = Invite { relay: "wss://farwire-relay.onrender.com".into(), room: [3u8; 32], secret: [4u8; 32] };
+    let link = invite.to_link();
+    assert!(link.starts_with("farwire+wss://farwire-relay.onrender.com/"), "{link}");
+    assert_eq!(parse_join(&format!("join: {link}")), Ok(JoinTarget::Invite(invite)));
+    let code = room::code_link("wss://farwire-relay.onrender.com", "482-913-0571");
+    assert_eq!(parse_join(&code), Ok(JoinTarget::Code { relay: Some("wss://farwire-relay.onrender.com".into()), code: "482-913-0571".into() }));
+}
+
+#[test]
+fn a_session_runs_over_websockets_plain_and_behind_https() {
+    let (ws, port) = ws_relay();
+    let wss = behind_https(port);
+    for relay in [ws, wss] {
+        Client::ping(&relay).unwrap_or_else(|e| panic!("{relay} answers: {e}"));
+        let (mut host, invite) = Peer::create_room(Identity::generate(), "on the web");
+        let ch = host.create_channel("Mike: vocals");
+        let code = room::new_code();
+        assert!(Client::register(&relay, &code, invite.room).unwrap());
+        assert_eq!(Client::lookup(&relay, &code).unwrap(), Some(invite.room));
+        let room_hex = room::room_hex(&invite.room);
+        let mut host_net = Client::connect(&relay, &room_hex).unwrap();
+        host_net.sync(&mut host).unwrap();
+        let mut guest = Peer::open_room(Identity::generate(), invite.room, Some(invite.secret));
+        let mut guest_net = Client::connect(&relay, &room_hex).unwrap();
+        wait_until(&format!("the guest to join over {relay}"), || {
+            guest_net.sync(&mut guest).unwrap();
+            guest.ensure_membership("Ana");
+            guest_net.sync(&mut guest).unwrap();
+            guest.room_status() == RoomStatus::Member && guest.session.channels.contains_key(&ch)
+        });
+        let theirs = guest.create_channel("Ana: guitar");
+        guest_net.sync(&mut guest).unwrap();
+        wait_until("the host to see the guest's channel", || {
+            host_net.sync(&mut host).unwrap();
+            host.session.channels.contains_key(&theirs)
+        });
+    }
+}
+
+#[test]
+fn big_frames_cross_a_websocket_relay_behind_https_both_ways() {
+    let (_, port) = ws_relay();
+    let relay = behind_https(port);
+    let mut a = Client::connect(&relay, "busy").unwrap();
+    let mut b = Client::connect(&relay, "busy").unwrap();
+    let blob = |seed: f32| Frame::Blob { hash: [seed as u8; 32], pcm: (0..1_000_000).map(|i| (i as f32 * seed).cos()).collect() };
+    let (fa, fb) = (blob(1.0), blob(2.0));
+    let (fa2, fb2) = (fa.clone(), fb.clone());
+    let ta = thread::spawn(move || {
+        a.send(&fa2).unwrap();
+        a
+    });
+    let tb = thread::spawn(move || {
+        b.send(&fb2).unwrap();
+        b
+    });
+    let (a, b) = (ta.join().unwrap(), tb.join().unwrap());
+    assert_eq!(encode(&b.incoming.recv_timeout(Duration::from_secs(30)).unwrap()), encode(&fa));
+    assert_eq!(encode(&a.incoming.recv_timeout(Duration::from_secs(30)).unwrap()), encode(&fb));
+}
+
+#[test]
+fn a_session_moves_onto_a_websocket_relay() {
+    let here = plain_relay();
+    let (_, port) = ws_relay();
+    let there = behind_https(port);
+    let (mut host, invite) = Peer::create_room(Identity::generate(), "Dev session");
+    let ch = host.create_channel("Mike: vocals");
+    let room_hex = room::room_hex(&invite.room);
+    let mut host_net = Client::connect(&here, &room_hex).unwrap();
+    host_net.sync(&mut host).unwrap();
+    // The session's two changes (its start and the channel), once this relay has them.
+    wait_until("the session to copy", || copy_room(&here, &there, &room_hex).map_or(false, |n| n >= 2));
+    let mut ben = Peer::open_room(Identity::generate(), invite.room, Some(invite.secret));
+    let mut ben_net = Client::connect(&there, &room_hex).unwrap();
+    wait_until("Ben to see the session at the WebSocket relay", || {
+        ben_net.sync(&mut ben).unwrap();
+        ben.ensure_membership("Ben");
+        ben_net.sync(&mut ben).unwrap();
+        ben.room_status() == RoomStatus::Member && ben.session.channels.contains_key(&ch)
+    });
+}
+
+#[test]
+fn a_websocket_relay_answers_web_requests_with_a_page() {
+    use std::io::{Read, Write};
+    let (_, port) = ws_relay();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut page = String::new();
+    s.read_to_string(&mut page).unwrap();
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("farwire relay"), "{page}");
+    // And a plain TCP client (no WebSocket) is turned away rather than left hanging.
+    assert!(Client::ping(&format!("127.0.0.1:{port}")).is_err());
+}

@@ -293,7 +293,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             ui.end_row();
             ui.label("Relay");
             ui.horizontal(|ui| {
-                if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447 or tls://host").desired_width(200.0)).changed() {
+                if ui.add(egui::TextEdit::singleline(&mut st.relay).hint_text("host:7447, tls://host or wss://host").desired_width(200.0)).changed() {
                     st.seen_relay = st.relay.trim().to_string();
                     params.config.write().relay = st.seen_relay.clone();
                 }
@@ -765,7 +765,7 @@ fn reach(relay: &str) -> Reach {
 fn public_relay_box(ui: &mut egui::Ui, st: &mut Ui) {
     ui.vertical(|ui| {
         ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut st.public_relay).hint_text("tls://relay.example.com").desired_width(200.0))
+            ui.add(egui::TextEdit::singleline(&mut st.public_relay).hint_text("wss://relay.onrender.com").desired_width(200.0))
                 .on_hover_text("A relay every DAW can reach, for sessions with people on other computers. Saved for every farwire on this computer.");
             if ui.small_button("Paste").clicked() {
                 if let Some(text) = read_clipboard() {

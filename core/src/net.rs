@@ -1,7 +1,8 @@
 //! Length-prefixed frames over TCP (optionally TLS), a room relay, and a client.
 //!
-//! A relay address is `host:port` for plain TCP, or `tls://host[:port]` for TLS (port
-//! 443 unless given). Room traffic is end-to-end encrypted with the room key either way;
+//! A relay address is `host:port` for plain TCP, `tls://host[:port]` for TLS (port
+//! 443 unless given), or `wss://host[:port]` for a relay behind a web host that only
+//! passes HTTPS (WebSocket over TLS, see [`crate::ws`]). Room traffic is end-to-end encrypted with the room key either way;
 //! TLS also hides which rooms you use, and gets through networks that only let web
 //! traffic out.
 
@@ -36,10 +37,12 @@ pub const TLS_PORT: u16 = 443;
 
 // ---- relay addresses -----------------------------------------------------------
 
-/// Where a relay is, and whether it speaks TLS.
+/// Where a relay is, and how to talk to it.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RelayAddr {
     pub tls: bool,
+    /// Through a WebSocket (`wss://`, or `ws://` without TLS).
+    pub ws: bool,
     /// A host name or IP address; an IPv6 address without brackets.
     pub host: String,
     pub port: u16,
@@ -47,19 +50,31 @@ pub struct RelayAddr {
 
 impl RelayAddr {
     /// Reads `host:port`, `host` (plain, port 7447), `tls://host[:port]` (port 443),
-    /// `[::1]:7447`, and the same after `farwire://` or `farwires://` (TLS).
+    /// `wss://host[:port]` (port 443), `ws://host[:port]` (port 80), `[::1]:7447`, and the
+    /// same after `farwire://`, `farwires://` (TLS) or `farwire+wss://`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
         let lower = s.to_ascii_lowercase();
-        let (tls, rest) = if let Some(i) = ["tls://", "farwires://"].iter().find_map(|p| lower.starts_with(p).then_some(p.len())) {
-            (true, &s[i..])
-        } else if let Some(i) = ["tcp://", "farwire://"].iter().find_map(|p| lower.starts_with(p).then_some(p.len())) {
-            (false, &s[i..])
-        } else {
-            (false, s)
+        const SCHEMES: [(&str, bool, bool); 8] = [
+            ("tls://", true, false),
+            ("farwires://", true, false),
+            ("wss://", true, true),
+            ("farwire+wss://", true, true),
+            ("ws://", false, true),
+            ("farwire+ws://", false, true),
+            ("tcp://", false, false),
+            ("farwire://", false, false),
+        ];
+        let (tls, ws, rest) = match SCHEMES.iter().find(|(p, ..)| lower.starts_with(p)) {
+            Some((p, tls, ws)) => (*tls, *ws, &s[p.len()..]),
+            None => (false, false, s),
         };
         let rest = rest.split('/').next().unwrap_or("");
-        let default_port = if tls { TLS_PORT } else { PLAIN_PORT };
+        let default_port = match (tls, ws) {
+            (true, _) => TLS_PORT,
+            (false, true) => 80,
+            (false, false) => PLAIN_PORT,
+        };
         let (host, port) = if let Some(v6) = rest.strip_prefix('[') {
             let (h, after) = v6.split_once(']').ok_or_else(|| format!("`{s}`: missing `]`"))?;
             match after.strip_prefix(':') {
@@ -81,16 +96,20 @@ impl RelayAddr {
         if host.chars().any(|c| c.is_whitespace() || c == '#' || c == '?') {
             return Err(format!("`{host}` isn't a host name"));
         }
-        Ok(Self { tls, host: host.to_string(), port })
+        Ok(Self { tls, ws, host: host.to_string(), port })
     }
 
-    /// How it's written in settings and invite links: `host:port`, or `tls://host[:port]`.
+    /// How it's written in settings: `host:port`, `tls://host[:port]` or `wss://host[:port]`.
     pub fn to_string(&self) -> String {
         let host = if self.host.contains(':') { format!("[{}]", self.host) } else { self.host.clone() };
-        match (self.tls, self.port) {
-            (true, TLS_PORT) => format!("tls://{host}"),
-            (true, p) => format!("tls://{host}:{p}"),
-            (false, p) => format!("{host}:{p}"),
+        match (self.tls, self.ws, self.port) {
+            (true, false, TLS_PORT) => format!("tls://{host}"),
+            (true, false, p) => format!("tls://{host}:{p}"),
+            (true, true, TLS_PORT) => format!("wss://{host}"),
+            (true, true, p) => format!("wss://{host}:{p}"),
+            (false, true, 80) => format!("ws://{host}"),
+            (false, true, p) => format!("ws://{host}:{p}"),
+            (false, false, p) => format!("{host}:{p}"),
         }
     }
 
@@ -119,7 +138,7 @@ impl RelayAddr {
 /// Two addresses name the same relay.
 pub fn same_relay(a: &str, b: &str) -> bool {
     match (RelayAddr::parse(a), RelayAddr::parse(b)) {
-        (Ok(a), Ok(b)) => a.tls == b.tls && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host),
+        (Ok(a), Ok(b)) => a.tls == b.tls && a.ws == b.ws && a.port == b.port && a.host.eq_ignore_ascii_case(&b.host),
         _ => a.trim() == b.trim(),
     }
 }
@@ -183,12 +202,18 @@ impl Conn {
                     s.set_nodelay(true)?;
                     s.set_read_timeout(Some(timeout.max(Duration::from_secs(5))))?;
                     s.set_write_timeout(Some(Duration::from_secs(10)))?;
-                    if !addr.tls {
-                        return Self::plain(s);
+                    let mut conn = if addr.tls {
+                        let socket = s.try_clone()?;
+                        let (r, w) = crate::tls::connect(s, &addr.host)?;
+                        Self { reader: Box::new(r), writer: Box::new(w), socket }
+                    } else {
+                        Self::plain(s)?
+                    };
+                    if addr.ws {
+                        let (r, w) = crate::ws::connect(conn.reader, conn.writer, &addr.host, addr.port, addr.tls)?;
+                        conn = Self { reader: Box::new(r), writer: Box::new(w), socket: conn.socket };
                     }
-                    let socket = s.try_clone()?;
-                    let (r, w) = crate::tls::connect(s, &addr.host)?;
-                    return Ok(Self { reader: Box::new(r), writer: Box::new(w), socket });
+                    return Ok(conn);
                 }
                 Err(e) => last = e,
             }
@@ -351,9 +376,40 @@ impl Relay {
         }
     }
 
+    /// Accepts WebSocket connections forever, on plain HTTP: put TLS in front (a web
+    /// host's proxy does). Other web requests get a short page, so health checks pass.
+    /// With `trust_forwarded`, the per-address limit counts the address the proxy reports
+    /// in `X-Forwarded-For` rather than the proxy's own.
+    pub fn serve_ws(self: &Arc<Self>, listener: TcpListener, trust_forwarded: bool) {
+        for conn in listener.incoming() {
+            let Ok(stream) = conn else { continue };
+            let _ = stream.set_nodelay(true);
+            let relay = self.clone();
+            let _ = thread::Builder::new().name("farwire-relay-ws".into()).spawn(move || {
+                let _ = stream.set_read_timeout(Some(HELLO_TIMEOUT));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
+                let Ok(conn) = Conn::plain(stream) else { return };
+                let peer = conn.socket.peer_addr().ok().map(|a| a.ip());
+                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded) else {
+                    let _ = conn.socket.shutdown(std::net::Shutdown::Both);
+                    return;
+                };
+                let Some(ip) = forwarded.or(peer) else { return };
+                let Some(_guard) = relay.admit_ip(ip) else {
+                    let _ = conn.socket.shutdown(std::net::Shutdown::Both);
+                    return;
+                };
+                relay.serve_client(Conn { reader: Box::new(r), writer: Box::new(w), socket: conn.socket });
+            });
+        }
+    }
+
     /// Counts the connection against its address, or turns it away.
     fn admit(self: &Arc<Self>, stream: &TcpStream) -> Option<IpGuard> {
-        let ip = stream.peer_addr().ok()?.ip();
+        self.admit_ip(stream.peer_addr().ok()?.ip())
+    }
+
+    fn admit_ip(self: &Arc<Self>, ip: IpAddr) -> Option<IpGuard> {
         let max = self.max_per_ip.load(Ordering::Relaxed);
         let mut per_ip = self.per_ip.lock().unwrap();
         let n = per_ip.entry(ip).or_insert(0);

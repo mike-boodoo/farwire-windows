@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! relay [ADDR] [--data DIR] [--tls ADDR (--cert FILE --key FILE | --self-signed NAME)]
-//!       [--no-plain] [--max-per-ip N]
+//!       [--ws ADDR [--trust-forwarded]] [--no-plain] [--max-per-ip N]
 //! relay --check RELAY
 //! ```
 use farwire::net::{Client, Relay};
@@ -25,12 +25,20 @@ usage: relay [ADDR] [options]
   --self-signed NAME   make a certificate for NAME instead (a host name or IP address);
                        it's kept as relay-cert.pem in the data directory, and DAWs trust it
                        with FARWIRE_RELAY_CA=relay-cert.pem
-  --no-plain           TLS only
+  --ws ADDR            also take WebSocket connections on plain HTTP here, for a web host
+                       that puts its own HTTPS in front (Render, Fly, a reverse proxy);
+                       DAWs connect as wss://host. Other web requests get a short page.
+  --trust-forwarded    behind such a proxy: limit connections by the address in
+                       X-Forwarded-For, not the proxy's
+  --no-plain           no plain TCP listener (TLS and/or WebSocket only)
   --max-per-ip N       at most N connections at once from one address (default 64; 0: no limit)
   --check RELAY        see whether a relay answers, e.g. --check tls://relay.example.com
 
-DAWs reach a plain relay as host:7447, and a TLS relay as tls://host (port 443) or
-tls://host:port.";
+DAWs reach a plain relay as host:7447, a TLS relay as tls://host (port 443) or
+tls://host:port, and a WebSocket relay behind HTTPS as wss://host.
+
+ADDR, --tls and --ws addresses may say $PORT, which is replaced by the PORT environment
+variable (10000 when it isn't set), as web hosts expect: --ws 0.0.0.0:$PORT";
 
 fn main() {
     let mut plain = Some("0.0.0.0:7447".to_string());
@@ -39,6 +47,8 @@ fn main() {
     let (mut cert, mut key, mut self_signed) = (None, None, None);
     let mut data = None;
     let mut max_per_ip = 64usize;
+    let mut ws_addr = None;
+    let mut trust_forwarded = false;
     let mut args = std::env::args().skip(1);
     let need = |v: Option<String>, flag: &str| v.unwrap_or_else(|| fail(&format!("{flag} needs a value")));
     while let Some(a) = args.next() {
@@ -49,6 +59,8 @@ fn main() {
             "--key" => key = Some(PathBuf::from(need(args.next(), "--key"))),
             "--self-signed" => self_signed = Some(need(args.next(), "--self-signed")),
             "--no-plain" => no_plain = true,
+            "--ws" => ws_addr = Some(need(args.next(), "--ws")),
+            "--trust-forwarded" => trust_forwarded = true,
             "--max-per-ip" => max_per_ip = need(args.next(), "--max-per-ip").parse().unwrap_or_else(|_| fail("--max-per-ip needs a number")),
             "--check" => return check(&need(args.next(), "--check")),
             "-h" | "--help" => return println!("{USAGE}"),
@@ -59,6 +71,9 @@ fn main() {
     if no_plain {
         plain = None;
     }
+    let port = std::env::var("PORT").ok().filter(|p| p.parse::<u16>().is_ok()).unwrap_or_else(|| "10000".into());
+    let expand = |a: String| a.replace("$PORT", &port);
+    let (plain, tls_addr, ws_addr) = (plain.map(expand), tls_addr.map(expand), ws_addr.map(expand));
 
     let tls = match (&tls_addr, cert, key, self_signed) {
         (None, None, None, None) => None,
@@ -81,8 +96,8 @@ fn main() {
         }
         (Some(_), ..) => fail("--tls needs either --cert and --key, or --self-signed NAME"),
     };
-    if plain.is_none() && tls.is_none() {
-        fail("--no-plain leaves nothing to listen on; add --tls");
+    if plain.is_none() && tls.is_none() && ws_addr.is_none() {
+        fail("--no-plain leaves nothing to listen on; add --tls or --ws");
     }
 
     let relay = Relay::new(data.clone());
@@ -97,6 +112,12 @@ fn main() {
         println!("farwire relay listening with TLS on {addr}");
         let relay = relay.clone();
         threads.push(std::thread::spawn(move || relay.serve(listener, Some(tls))));
+    }
+    if let Some(addr) = ws_addr {
+        let listener = TcpListener::bind(&addr).unwrap_or_else(|e| fail(&format!("can't listen on {addr}: {e}")));
+        println!("farwire relay taking WebSocket connections on {addr}{}", if trust_forwarded { " (behind a proxy)" } else { "" });
+        let relay = relay.clone();
+        threads.push(std::thread::spawn(move || relay.serve_ws(listener, trust_forwarded)));
     }
     if let Some(addr) = plain {
         let listener = TcpListener::bind(&addr).unwrap_or_else(|e| fail(&format!("can't listen on {addr}: {e}")));

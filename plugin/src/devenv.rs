@@ -111,7 +111,7 @@ impl NetworkDoor {
                 }
             })
             .map_err(|e| e.to_string())?;
-        Ok(Self { addr: RelayAddr { tls: false, host: ip.to_string(), port }.to_string(), stop, port, open })
+        Ok(Self { addr: RelayAddr { tls: false, ws: false, host: ip.to_string(), port }.to_string(), stop, port, open })
     }
 
     fn close(self) {
