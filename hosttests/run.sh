@@ -4,10 +4,12 @@
 #   hosttests/run.sh            # after: cargo xtask bundle farwire-plugin --release
 #
 # 1. pluginval (strictness 10) on farwire.vst3: loading, processing, state, editor, fuzzing.
-# 2. Ardour's own VST3 scanner: does a real DAW recognise and instantiate it?
+# 2. Ardour's own VST3 scanner: does a real DAW recognise and instantiate both plug-ins,
+#    farwire as an effect and farwire MIDI as an instrument with no audio input?
 # 3. Carla, two instances of the plugin binary, through a relay to a command-line producer:
 #    one sends a recorded take, the other plays the remote producer live.
-# 4. Carla again on a virtual display: opens both plugin windows and screenshots them.
+# 4. Carla with a JACK MIDI keyboard: Send MIDI passes the notes to the producer live.
+# 5. Carla again on a virtual display: opens both plugin windows and screenshots them.
 #
 # Installs what it needs with apt (jackd2, carla, ardour, xvfb, openbox, mesa) and pip (JACK-Client, numpy).
 set -euo pipefail
@@ -40,8 +42,12 @@ fi
 
 echo "== 2. Ardour's VST3 scanner =="
 LD_LIBRARY_PATH=/usr/lib/ardour8 /usr/lib/ardour8/ardour-vst3-scanner -f ~/.vst3/farwire.vst3 > "$OUT/ardour-scan.log" 2>&1 || true
-grep "Found Plugin: farwire" "$OUT/ardour-scan.log" > /dev/null \
-  && echo "pass: Ardour found and instantiated farwire" || { echo "FAIL (log: $OUT/ardour-scan.log)"; exit 1; }
+{ grep -q "Found Plugin: farwire$" "$OUT/ardour-scan.log" && grep -q "Found Plugin: farwire MIDI$" "$OUT/ardour-scan.log"; } \
+  || { echo "FAIL: Ardour didn't find both plug-ins (log: $OUT/ardour-scan.log)"; exit 1; }
+CACHE=$(sed -n 's/.*Saved VST3 plugin cache to //p' "$OUT/ardour-scan.log")
+grep -q 'name="farwire MIDI" [^>]*category="Instrument[^>]*n_inputs="0"' "$CACHE" \
+  || { echo "FAIL: Ardour doesn't list farwire MIDI as an instrument without audio input:"; cat "$CACHE"; exit 1; }
+echo "pass: Ardour found and instantiated farwire (effect) and farwire MIDI (instrument)"
 
 pgrep -x jackd >/dev/null || { jackd -d dummy -r 48000 -p 256 > "$OUT/jackd.log" 2>&1 & sleep 2; }
 start_session() { # $1 = out dir, rest = extra args
@@ -65,7 +71,17 @@ grep "take:" "$OUT/e2e/session.log" || { echo "FAIL: Ben never received Mike's t
 grep -q "dominant 66[0-9]" "$OUT/e2e/carla.log" || { echo "FAIL: Carla didn't play Ben's tone"; exit 1; }
 echo "pass"
 
-echo "== 4. Plugin windows inside Carla =="
+echo "== 4. Carla: a MIDI keyboard into Send MIDI =="
+start_session "$OUT/midi"
+FARWIRE_RELAY=$RELAY_ADDR FARWIRE_NAME=Mike FARWIRE_JOIN="$(cat "$OUT/midi/invite.txt")" \
+  python3 "$ROOT/hosttests/carla_midi.py" 2>&1 | grep "CARLA" | tee "$OUT/midi/carla.log"
+sleep 3
+cat "$OUT/midi/session.log"
+grep -q "notes received, last 69" "$OUT/midi/session.log" || { echo "FAIL: Ben never heard Mike's first note live"; exit 1; }
+grep -q "midi take: .* 4 notes" "$OUT/midi/session.log" || { echo "FAIL: Ben didn't get Mike's four-note MIDI take"; exit 1; }
+echo "pass"
+
+echo "== 5. Plugin windows inside Carla =="
 start_session "$OUT/gui" --send-tone 330 40
 cat > "$OUT/gui/run.sh" <<EOF
 #!/bin/bash

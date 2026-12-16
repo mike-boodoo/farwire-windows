@@ -514,6 +514,9 @@ fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate:
             ui.label(RichText::new("arm to play live; the DAW doesn't need to be playing").weak());
         }
     });
+    if midi {
+        midi_from_daw(ui, st, armed);
+    }
     if !snap.record_status.is_empty() {
         ui.label(RichText::new(&snap.record_status).weak());
     }
@@ -522,6 +525,33 @@ fn draw_send(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &crate:
         ui.label(RichText::new(format!("{dropped} audio blocks dropped (network thread fell behind)")).color(AMBER));
     }
     midi_dropped(ui, st);
+}
+
+/// Send MIDI: whether the DAW passes any notes to farwire at all. Many DAWs give
+/// no MIDI to an audio effect, which is the commonest reason nothing reaches the
+/// other computer.
+fn midi_from_daw(ui: &mut egui::Ui, st: &Ui, armed: bool) {
+    let notes = st.shared.midi_from_daw.load(Ordering::Relaxed);
+    let last = st.shared.last_note_from_daw.load(Ordering::Relaxed);
+    if notes > 0 && last > 0 {
+        ui.label(
+            RichText::new(format!("MIDI from your DAW: {notes} notes (last {})", note_name((last - 1) as u8))).color(GREEN),
+        );
+    } else if armed {
+        ui.label(
+            RichText::new(
+                "No MIDI from your DAW yet. Put \"farwire MIDI\" on a MIDI or instrument track, \
+                 arm that track and play.",
+            )
+            .color(AMBER),
+        )
+        .on_hover_text(
+            "Many DAWs give no MIDI to an audio effect. \"farwire MIDI\" is an instrument, \
+             so the DAW sends it your keyboard.",
+        );
+    } else {
+        ui.label(RichText::new("No MIDI from your DAW yet").weak());
+    }
 }
 
 fn midi_dropped(ui: &mut egui::Ui, st: &Ui) {

@@ -31,7 +31,59 @@ use rt::BlockInfo;
 use shared::{Config, MidiBuf, MidiMsg, Mode, Shared};
 use std::sync::Arc;
 
-pub struct Farwire {
+/// What sets the two plug-ins apart: farwire, an audio effect, and farwire MIDI, the
+/// same plug-in presented as an instrument. Many DAWs (Ableton Live, FL Studio, Logic)
+/// don't pass MIDI to audio effects, so Send MIDI there needs farwire MIDI on a MIDI
+/// track; on the receiving side it plays remote notes on its built-in synth like any
+/// instrument.
+pub trait Flavor: 'static + Send + Sync {
+    const NAME: &'static str;
+    const DEFAULT_MODE: Mode;
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout];
+    const CLAP_ID: &'static str;
+    const CLAP_DESCRIPTION: &'static str;
+    const CLAP_FEATURES: &'static [ClapFeature];
+    const VST3_CLASS_ID: [u8; 16];
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory];
+}
+
+const STEREO: AudioIOLayout =
+    AudioIOLayout { main_input_channels: NonZeroU32::new(2), main_output_channels: NonZeroU32::new(2), ..AudioIOLayout::const_default() };
+const MONO: AudioIOLayout =
+    AudioIOLayout { main_input_channels: NonZeroU32::new(1), main_output_channels: NonZeroU32::new(1), ..AudioIOLayout::const_default() };
+/// An instrument's usual shape: no audio in, stereo out.
+const INSTRUMENT: AudioIOLayout = AudioIOLayout { main_input_channels: None, main_output_channels: NonZeroU32::new(2), ..AudioIOLayout::const_default() };
+
+pub struct AsEffect;
+impl Flavor for AsEffect {
+    const NAME: &'static str = "farwire";
+    const DEFAULT_MODE: Mode = Mode::Send;
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[STEREO, MONO];
+    const CLAP_ID: &'static str = "io.farwire.shared-channel";
+    const CLAP_DESCRIPTION: &'static str = "Shared, owner-attributed channels between remote DAWs";
+    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Stereo, ClapFeature::Mono, ClapFeature::Utility];
+    const VST3_CLASS_ID: [u8; 16] = *b"FarwireSharedCh1";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Tools, Vst3SubCategory::Network];
+}
+
+pub struct AsInstrument;
+impl Flavor for AsInstrument {
+    const NAME: &'static str = "farwire MIDI";
+    const DEFAULT_MODE: Mode = Mode::SendMidi;
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[INSTRUMENT, STEREO];
+    const CLAP_ID: &'static str = "io.farwire.midi";
+    const CLAP_DESCRIPTION: &'static str = "farwire on a MIDI track: send your keyboard to other DAWs, or play theirs";
+    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::Instrument, ClapFeature::Synthesizer, ClapFeature::Stereo, ClapFeature::Utility];
+    const VST3_CLASS_ID: [u8; 16] = *b"FarwireMidiTrk01";
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Instrument, Vst3SubCategory::Tools, Vst3SubCategory::Network];
+}
+
+/// The audio-effect plug-in, "farwire".
+pub type Farwire = FarwireOf<AsEffect>;
+/// The instrument plug-in, "farwire MIDI".
+pub type FarwireMidi = FarwireOf<AsInstrument>;
+
+pub struct FarwireOf<F: Flavor> {
     params: Arc<FarwireParams>,
     shared: Arc<Shared>,
     /// The audio-thread state and the threads behind it; see `host.rs`.
@@ -39,6 +91,7 @@ pub struct Farwire {
     gains: Vec<f32>,
     midi_in: Vec<MidiMsg>,
     midi_out: MidiBuf,
+    flavor: std::marker::PhantomData<F>,
 }
 
 #[derive(Params)]
@@ -75,10 +128,17 @@ pub struct FarwireParams {
 
 impl Default for FarwireParams {
     fn default() -> Self {
+        Self::with_mode(Mode::Send)
+    }
+}
+
+impl FarwireParams {
+    /// Parameters for a new instance starting in `mode`.
+    pub fn with_mode(mode: Mode) -> Self {
         Self {
             editor_state: EguiState::from_size(520, 780),
             config: Arc::new(RwLock::new(Config::default())),
-            mode: EnumParam::new("Mode", Mode::Send),
+            mode: EnumParam::new("Mode", mode),
             record: BoolParam::new("Record", false),
             monitor_gain: FloatParam::new(
                 "Monitor",
@@ -100,15 +160,16 @@ impl Default for FarwireParams {
     }
 }
 
-impl Default for Farwire {
+impl<F: Flavor> Default for FarwireOf<F> {
     fn default() -> Self {
         Self {
-            params: Arc::new(FarwireParams::default()),
+            params: Arc::new(FarwireParams::with_mode(F::DEFAULT_MODE)),
             shared: Shared::new(),
             running: None,
             gains: Vec::new(),
             midi_in: Vec::with_capacity(rt::MIDI_OUT_CAPACITY),
             midi_out: host::new_midi_out(),
+            flavor: std::marker::PhantomData,
         }
     }
 }
@@ -156,25 +217,14 @@ fn apply_env_setup(config: &RwLock<Config>, shared: &Shared) -> bool {
     joining
 }
 
-impl Plugin for Farwire {
-    const NAME: &'static str = "farwire";
+impl<F: Flavor> Plugin for FarwireOf<F> {
+    const NAME: &'static str = F::NAME;
     const VENDOR: &'static str = "farwire";
     const URL: &'static str = "https://github.com/farwire/farwire";
     const EMAIL: &'static str = "info@example.com";
     const VERSION: &'static str = update::VERSION;
 
-    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = &[
-        AudioIOLayout {
-            main_input_channels: NonZeroU32::new(2),
-            main_output_channels: NonZeroU32::new(2),
-            ..AudioIOLayout::const_default()
-        },
-        AudioIOLayout {
-            main_input_channels: NonZeroU32::new(1),
-            main_output_channels: NonZeroU32::new(1),
-            ..AudioIOLayout::const_default()
-        },
-    ];
+    const AUDIO_IO_LAYOUTS: &'static [AudioIOLayout] = F::AUDIO_IO_LAYOUTS;
 
     // Controllers (sustain, mod wheel) and pitch bend travel too, not only notes.
     const MIDI_INPUT: MidiConfig = MidiConfig::MidiCCs;
@@ -241,6 +291,10 @@ impl Plugin for Farwire {
         while let Some(event) = context.next_event() {
             let time = event.timing().min(n as u32 - 1);
             if let Some(MidiResult::Basic(data)) = event.as_midi() {
+                if data[0] & 0xF0 == 0x90 && data[2] > 0 {
+                    self.shared.midi_from_daw.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    self.shared.last_note_from_daw.store(data[1] as u32 + 1, std::sync::atomic::Ordering::Relaxed);
+                }
                 if self.midi_in.len() < self.midi_in.capacity() {
                     self.midi_in.push(MidiMsg { time, data });
                 }
@@ -257,18 +311,18 @@ impl Plugin for Farwire {
     }
 }
 
-impl ClapPlugin for Farwire {
-    const CLAP_ID: &'static str = "io.farwire.shared-channel";
-    const CLAP_DESCRIPTION: Option<&'static str> = Some("Shared, owner-attributed channels between remote DAWs");
+impl<F: Flavor> ClapPlugin for FarwireOf<F> {
+    const CLAP_ID: &'static str = F::CLAP_ID;
+    const CLAP_DESCRIPTION: Option<&'static str> = Some(F::CLAP_DESCRIPTION);
     const CLAP_MANUAL_URL: Option<&'static str> = None;
     const CLAP_SUPPORT_URL: Option<&'static str> = None;
-    const CLAP_FEATURES: &'static [ClapFeature] = &[ClapFeature::AudioEffect, ClapFeature::Stereo, ClapFeature::Mono, ClapFeature::Utility];
+    const CLAP_FEATURES: &'static [ClapFeature] = F::CLAP_FEATURES;
 }
 
-impl Vst3Plugin for Farwire {
-    const VST3_CLASS_ID: [u8; 16] = *b"FarwireSharedCh1";
-    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = &[Vst3SubCategory::Fx, Vst3SubCategory::Tools, Vst3SubCategory::Network];
+impl<F: Flavor> Vst3Plugin for FarwireOf<F> {
+    const VST3_CLASS_ID: [u8; 16] = F::VST3_CLASS_ID;
+    const VST3_SUBCATEGORIES: &'static [Vst3SubCategory] = F::VST3_SUBCATEGORIES;
 }
 
-nih_export_clap!(Farwire);
-nih_export_vst3!(Farwire);
+nih_export_clap!(Farwire, FarwireMidi);
+nih_export_vst3!(Farwire, FarwireMidi);

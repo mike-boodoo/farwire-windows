@@ -331,6 +331,10 @@ pub struct Shared {
     pub live_midi_active: AtomicBool,
     /// MIDI messages that could not be passed on (a full ring or output buffer).
     pub midi_dropped: AtomicU64,
+    /// Send MIDI: note-ons the DAW has passed to farwire, and the last one's note
+    /// number plus one (0: none yet). Shows whether the DAW routes MIDI to farwire at all.
+    pub midi_from_daw: AtomicU64,
+    pub last_note_from_daw: std::sync::atomic::AtomicU32,
     /// Receive MIDI: the keys down right now, as bits (note `n` is bit `n % 64` of word `n / 64`).
     pub midi_notes: [AtomicU64; 2],
     pub recording: AtomicBool,

@@ -57,6 +57,10 @@ Then rescan plug-ins in your DAW.
 - CLAP: Bitwig, Reaper, Studio One, FL Studio and others with CLAP support.
 - Not supported yet: Logic Pro (needs Audio Unit) and Pro Tools (needs AAX).
 
+Your DAW lists two plug-ins: **farwire** (an effect, for audio) and **farwire MIDI**
+(an instrument, for sending or receiving MIDI). For MIDI, put farwire MIDI on a MIDI
+track: many DAWs give no MIDI to an effect.
+
 ## Running the relay
 
 Producers on the same network don't need one: in the plugin window, under
@@ -100,7 +104,13 @@ Sessions work like meetings.
 5. Producer B: on a new track, choose Receive mode and pick A's channel. B
    hears A live while A records. After the take ends it plays back in time
    with B's transport, from the same song position A recorded at.
-6. Either producer can add Low-pass, High-pass or Gain to the shared channel.
+6. For MIDI instead: Producer A puts **farwire MIDI** on a MIDI track their
+   keyboard plays, arms that track in the DAW, and arms Record in farwire.
+   The window shows "MIDI from your DAW" counting notes as A plays. Producer B
+   puts farwire on a track, picks **Receive MIDI** and A's MIDI channel, and
+   hears A on farwire's built-in synth (or routes farwire's MIDI output to an
+   instrument).
+7. Either producer can add Low-pass, High-pass or Gain to the shared channel.
    Everyone hears the same chain, and each effect shows who added it.
 
 The host can remove people. A removed person's later changes stop counting and

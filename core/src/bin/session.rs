@@ -6,8 +6,10 @@
 //! Writes OUT_DIR/invite.txt with the link, and exits after the first finished
 //! take from someone else (or after SECONDS, default 120). With `--send-tone`,
 //! once someone joins it also records a sine take into its own channel
-//! "NAME: tone", streamed in real time. Useful for listening in from a server,
-//! and for testing the plugin inside a real DAW or plugin host.
+//! "NAME: tone", streamed in real time. Live MIDI from someone else's MIDI
+//! channel is reported note by note, and a finished MIDI take counts as a take.
+//! Useful for listening in from a server, and for testing the plugin inside a
+//! real DAW or plugin host.
 
 use farwire::audio::SAMPLE_RATE;
 use farwire::crdt::Identity;
@@ -40,6 +42,7 @@ fn main() {
     peer.set_profile(name).unwrap();
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut reported_live = std::collections::HashMap::new();
+    let mut reported_notes: std::collections::HashMap<farwire::crdt::OpId, usize> = std::collections::HashMap::new();
     let mut members_seen = 1;
     // Sending a tone: (channel, samples sent, start time).
     let mut tone_state: Option<(farwire::crdt::OpId, usize, Instant)> = None;
@@ -116,6 +119,23 @@ fn main() {
                     let _ = ch_id;
                     got_take = true;
                 }
+            }
+        }
+        for (take_id, midi) in &peer.midi_takes {
+            let Some(ch) = peer.session.channels.get(&midi.channel) else { continue };
+            if ch.owner == peer.actor() {
+                continue;
+            }
+            let notes: Vec<u8> = midi.events.iter().filter(|e| e.data[0] & 0xF0 == 0x90 && e.data[2] > 0).map(|e| e.data[1]).collect();
+            let seen = reported_notes.entry(*take_id).or_insert(0);
+            if notes.len() > *seen {
+                *seen = notes.len();
+                println!("midi: \"{}\" · {} notes received, last {}", ch.name.value, notes.len(), notes[notes.len() - 1]);
+            }
+            let ended = ch.takes.get(take_id).is_some_and(|t| t.end.is_some());
+            if ended && midi.lossless && !got_take {
+                println!("midi take: \"{}\" · {} events, {} notes · lossless", ch.name.value, midi.events.len(), notes.len());
+                got_take = true;
             }
         }
         std::thread::sleep(Duration::from_millis(5));

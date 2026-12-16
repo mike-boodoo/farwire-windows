@@ -106,10 +106,16 @@ check at another `latest.txt` (empty turns it off). Code: `plugin/src/update.rs`
 
 ## Remote MIDI: play someone else's instrument
 
-farwire has two MIDI modes next to the audio ones:
+farwire has two MIDI modes next to the audio ones. The download holds two plug-ins:
+**farwire**, an audio effect, and **farwire MIDI**, the same plug-in presented to the
+DAW as an instrument, which starts in Send MIDI. Use farwire MIDI for MIDI. Many DAWs
+(Ableton Live, FL Studio and others) give an audio effect no MIDI at all, so a keyboard
+never reaches farwire there; an instrument on a MIDI track always gets it.
 
-- **Send MIDI**: put farwire on a MIDI or instrument track that your keyboard plays.
-  Arm **Record**, and what you play goes into your own shared MIDI channel. Everyone in
+- **Send MIDI**: put **farwire MIDI** on a MIDI or instrument track that your keyboard
+  plays, and arm that track in the DAW so the keyboard reaches it. The panel shows
+  **MIDI from your DAW: N notes** as they arrive; if it stays at "No MIDI from your DAW
+  yet" while you play, the DAW isn't passing your keyboard to farwire. Arm **Record**, and what you play goes into your own shared MIDI channel. Everyone in
   the session gets it live, and the take is kept when you disarm. The DAW doesn't need
   to be playing: arming is enough to play live, and the take lands at the song position
   where you armed. Your MIDI also passes through, so your own instrument keeps playing.
@@ -134,8 +140,10 @@ slightly.
 
 A plugin's MIDI output goes wherever your DAW sends it. Reaper and Bitwig can route it
 to an instrument; not every DAW routes MIDI out of an effect plugin, so check yours.
-Remote MIDI is tested through the plugin's own code and in the dev server's virtual
-DAWs, but nobody has played it in a real DAW yet.
+Remote MIDI is tested through the plugin's own code, in the dev server's virtual
+DAWs, and in Carla, where a JACK MIDI keyboard plays into Send MIDI and another
+producer receives the notes live (`hosttests/carla_midi.py`). Nobody has played it in
+a commercial DAW yet.
 
 ## The plugin window and its development environment
 
@@ -477,16 +485,21 @@ Sessions work like meeting rooms:
 `hosttests/run.sh` (Linux, after `cargo xtask bundle farwire-plugin --release`)
 loads the built plugin binaries in real hosts. CI runs it on every push.
 
-1. **pluginval**, strictness 10, on `farwire.vst3`: loading, the editor (also while
+1. **pluginval**, strictness 10, on `farwire.vst3` (both farwire and farwire MIDI): loading, the editor (also while
    audio runs), processing, state save and restore, automation, parameter thread
    safety, bus layouts and fuzzing.
-2. **Ardour's own VST3 scanner** recognises and instantiates it (Fx, Tools,
-   Network; stereo in and out).
+2. **Ardour's own VST3 scanner** recognises and instantiates both: farwire (Fx, Tools,
+   Network; stereo in and out) and farwire MIDI (Instrument, Tools, Network; no audio
+   in, stereo out, MIDI in).
 3. **Carla** loads two instances of the plugin binary on a JACK fake sound card,
    joined to a session that `session` (a command-line producer) hosts through a relay.
    One instance records a 440 Hz take that arrives sample-identical. The other plays
    the command-line producer's 660 Hz tone live.
-4. **The plugin window**, opened inside Carla on a virtual display, screenshotted.
+4. **Carla with a MIDI keyboard**: a JACK client plays four notes into farwire in Send
+   MIDI. The command-line producer reports each note live, then the finished take.
+   Carla 2.5 loads only the first plug-in in a VST3 bundle, so this runs farwire in
+   Send MIDI rather than farwire MIDI; they are one binary with the same code.
+5. **The plugin window**, opened inside Carla on a virtual display, screenshotted.
 
 Not covered here: the Windows build (CI builds it; nobody has
 opened them in a DAW yet), Audio Unit and AAX hosts, and running inside a full
