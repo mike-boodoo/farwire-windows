@@ -29,6 +29,9 @@ session code, so Mac, Windows and Linux producers can share a session.
 | `deploy/` | Setting up a public relay: `setup-relay.sh` for a Debian or Ubuntu server, and a Dockerfile. |
 | `core/src/feature.rs`, `core/src/bin/feature-server.rs` | The feature server, which picks the plugin's preloaded effect, and its client. |
 | `core/src/reverb.rs` | The preloaded reverb. |
+| `core/src/autotune.rs` | Pitch correction for a recorded take: the cloud studio's auto-tune. |
+| `core/src/studio.rs`, `core/src/bin/studio.rs` | The cloud studio: the web service the website's Studio page sends takes to. |
+| `deploy/studio.Dockerfile` | The cloud studio as a Render web service (in `render.yaml` next to the relay). |
 | `core/src/module.rs` | Signed WebAssembly modules: the bundle format, signature checks, and the sandboxed, metered host. |
 | `modules/reverb/` | The reverb as a WebAssembly module (it compiles `core/src/reverb.rs` to wasm). |
 | `plugin/src/module_key.rs` | The public key the plugin trusts to sign modules. |
@@ -311,6 +314,7 @@ pages can't drive it.
 - `api.rs` also has `two_computers_through_a_public_relay`, which does nothing unless told its role: CI (`.github/workflows/public-relay.yml`) runs it on two machines at once, a Linux host and a Windows guest, meeting at the public relay on Render. The host starts a session and claims a code; the guest joins with it and is let in; the guest hears the host's guitar and keyboard live, then from the finished takes on its own timeline, and the host hears the guest.
 - `plugin/tests/update.rs`: updating from a release served behind redirects, as GitHub does: both installed formats replaced and files in use moved aside then cleared; a download that doesn't match its checksum, or a release missing a format, changes nothing.
 - `plugin/tests/sharing.rs`: the dev session opened to the network (someone joins at this computer's network address), moved to a public TLS relay with its history (someone joins there and sees everything; the Virtual DAW and the short code follow), and brought back to this computer.
+- `core/tests/studio.rs` and `core/src/autotune.rs`: the cloud studio over HTTP: a browser-style form, CORS (other sites refused), a sharp take landing on the key, a take following MIDI notes with reverb, limits and chunked uploads; pitch tracking, scale and MIDI targets, glides becoming steps, level kept.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
 - `plugin/tests/feature.rs`: a feature server swapping the reverb in and out of running audio through the plugin's poller, keeping it when the server is unreachable, no allocation on the audio thread; banner messages following the server, kept during an outage, gone when no server is set; the plugin sending its token over HTTPS, and showing a refused token.
@@ -318,6 +322,48 @@ pages can't drive it.
 - `devhost` (`api.rs`): two virtual DAWs at 48 and 44.1 kHz put in one session by the dev server; the receiver hears the take live, then plays it from its own timeline. Ana's on-screen keyboard plays the instrument in Ben's DAW live, then from the take on Ben's transport. `synth.rs`: the instrument and its sustain pedal.
 - `plugin/tests/midi.rs`: a keyboard at 48 kHz playing an instrument at 44.1 kHz through a real relay: live with the played spacing to the sample, the held note released when the player stops, the take placed on the receiver's timeline with a closing note off, no allocation on the audio thread. Also: notes released when the transport jumps or stops, MIDI thru, releasing notes when the mode changes, and resetting live timing after a pause.
 - `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+
+## Cloud studio: the website's virtual DAW
+
+The Nanofax website has a **Studio** page (`studio.html` in
+[mike-boodoo.github.io](https://github.com/mike-boodoo/mike-boodoo.github.io)): a virtual DAW
+in the browser with an audio track and a MIDI track. Someone opens it, connects their
+microphone, records a vocal, plays the MIDI track from the on-screen keyboard, their
+computer keyboard or a MIDI keyboard, and sends the vocal to the **cloud studio** for
+auto-tune. Then they download the mix, the tuned vocal or the MIDI as a `.mid` file.
+
+The cloud studio is `studio` (`core/src/bin/studio.rs`, `core/src/studio.rs`): a small web
+service with the effects rack of a virtual DAW. Its effect is pitch correction
+(`core/src/autotune.rs`), then the preloaded reverb:
+
+- **Pitch tracking**: YIN every 5 ms on a copy decimated to about 12 kHz, with a voicing
+  decision and a median filter against octave jumps.
+- **Targets**: the nearest note of a key and scale (major, minor, harmonic minor, dorian,
+  mixolydian, pentatonic, minor pentatonic, blues, chromatic), or the note the page's
+  MIDI track holds at that moment (in the voice's octave). **Retune speed** 0 ms is the
+  hard, robotic sound; 50 to 200 ms sounds natural. **Amount** and **transpose** too.
+- **Resynthesis**: TD-PSOLA on pitch marks aligned to the waveform, so the take keeps its
+  length and timing; breaths and consonants pass through.
+
+API (the page uses it; so can anything else):
+
+    GET  /healthz       ok
+    GET  /v1/info       keys, scales, limits (JSON)
+    POST /v1/autotune?key=A&scale=minor&speed=20&amount=1&transpose=0&reverb=0.2&room=0.6
+         body: a WAV, or multipart/form-data with `audio` (WAV) and, with follow=midi,
+         `notes` (one `start end note` line per note, seconds from the take's start)
+         answer: a 16-bit WAV at the take's rate; X-Studio-Report and X-Studio-Pitch headers
+
+Takes up to 5 minutes, two processed at once (`--jobs`), nothing stored. Browsers may call
+it only from the origins in `--allow-origin` or `FARWIRE_STUDIO_ORIGINS` (by default the
+Nanofax site and localhost). A minute of 48 kHz vocal takes about a second of CPU.
+
+    cargo run --release -p farwire --bin studio            # http://0.0.0.0:7470
+    # then open the page with ?studio=http://127.0.0.1:7470
+
+It runs next to the relay on Render (`render.yaml`, `deploy/studio.Dockerfile`) at
+`https://farwire-studio.onrender.com`, which the page uses by default. On the free plan it
+sleeps after 15 minutes; the page wakes it when it opens and says so while it waits.
 
 ## Remote features (preloaded effects)
 

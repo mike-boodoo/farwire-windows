@@ -1,5 +1,6 @@
-# Render Blueprint for the farwire relay: a free web service at
-# https://farwire-relay.onrender.com, which DAWs use as wss://farwire-relay.onrender.com.
+# Render Blueprint for farwire: the relay, a free web service at
+# https://farwire-relay.onrender.com, which DAWs use as wss://farwire-relay.onrender.com,
+# and the cloud studio at https://farwire-studio.onrender.com (the website's Studio page).
 # In Render: New > Blueprint, pick this repository. See deploy/README.md.
 services:
   - type: web
@@ -11,3 +12,18 @@ services:
     dockerContext: .
     healthCheckPath: /healthz
     autoDeploy: true
+
+  # The cloud studio: the Nanofax website's Studio page sends recorded takes here
+  # for pitch correction (https://farwire-studio.onrender.com). See deploy/README.md.
+  - type: web
+    name: farwire-studio
+    runtime: docker
+    plan: free
+    region: oregon
+    dockerfilePath: ./deploy/studio.Dockerfile
+    dockerContext: .
+    healthCheckPath: /healthz
+    autoDeploy: true
+    envVars:
+      - key: FARWIRE_STUDIO_ORIGINS
+        value: https://mike-boodoo.github.io,http://localhost:*,http://127.0.0.1:*

@@ -70,6 +70,15 @@ The free plan sleeps after 15 minutes without traffic (the plugin waits up to 90
 for it to wake) and has no lasting disk, so sessions it kept are forgotten when it restarts.
 For lasting sessions, use a paid plan and add a disk mounted at `/data`.
 
+## The cloud studio on Render
+
+`render.yaml` also describes **farwire-studio**, the web service the Nanofax website's
+Studio page sends recorded vocals to for auto-tune (`deploy/studio.Dockerfile`). Syncing
+the Blueprint in Render creates it at `https://farwire-studio.onrender.com`. It keeps
+nothing, so it needs no disk. `FARWIRE_STUDIO_ORIGINS` (comma separated) lists the web
+origins allowed to call it; add your own domain there if the site moves. Check it with
+`curl https://farwire-studio.onrender.com/healthz`.
+
 ## Docker
 
     docker build -f deploy/Dockerfile -t farwire-relay .
