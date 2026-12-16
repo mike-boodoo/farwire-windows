@@ -76,6 +76,10 @@ pub enum Body {
     /// use `StartTake` and `EndTake` the same way; `EndTake`'s hash is of the event list.
     /// Added after the others, so peers that predate it ignore MIDI channels.
     CreateMidiChannel { name: String },
+    /// Host only: list the session publicly, so anyone can find it, read it and listen
+    /// to it (not join it or change it), or take it off the list. Last write wins.
+    /// Added after the others, so peers that predate it ignore it.
+    SetPublic { public: bool },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -223,6 +227,15 @@ pub struct RoomState {
     /// Who was removed, and by which op. Removed people stay in `members` (their
     /// earlier work still counts); use `Session::is_member` for who is in now.
     pub removed: BTreeMap<Actor, OpId>,
+    /// Listed publicly, and the op that last said so (see `Body::SetPublic`).
+    pub public: Option<(bool, OpId)>,
+}
+
+impl RoomState {
+    /// The host has listed this session publicly.
+    pub fn is_public(&self) -> bool {
+        self.public.map_or(false, |(p, _)| p)
+    }
 }
 
 /// More than this many ops from people not admitted, and further ones are refused.
@@ -424,7 +437,8 @@ impl Session {
             | Body::CreateRoom { .. }
             | Body::Join { .. }
             | Body::Admit { .. }
-            | Body::Remove { .. } => unreachable!("handled above"),
+            | Body::Remove { .. }
+            | Body::SetPublic { .. } => unreachable!("handled above"),
             Body::RenameChannel { name, .. } => {
                 if who != ch.owner {
                     return Outcome::Rejected("only the owner can rename a channel");
@@ -513,7 +527,7 @@ impl Session {
         let at = op.id;
         let Some(expected) = self.expected_room else {
             return match op.body {
-                Body::CreateRoom { .. } | Body::Join { .. } | Body::Admit { .. } | Body::Remove { .. } => {
+                Body::CreateRoom { .. } | Body::Join { .. } | Body::Admit { .. } | Body::Remove { .. } | Body::SetPublic { .. } => {
                     Some(Outcome::Rejected("room ops need a session tied to a room"))
                 }
                 _ => None,
@@ -530,6 +544,7 @@ impl Session {
                 invite_key: *invite_key,
                 members: BTreeMap::from([(who, Via::Host)]),
                 removed: BTreeMap::new(),
+                public: None,
             });
             return Some(Outcome::Applied);
         }
@@ -573,6 +588,15 @@ impl Session {
                     // They stay in `members` so their earlier ops keep counting; `removed` marks the cut-off.
                     room.removed.insert(*actor, at);
                     self.rebuild_needed = true;
+                }
+                Some(Outcome::Applied)
+            }
+            Body::SetPublic { public } => {
+                if who != room.host {
+                    return Some(Outcome::Rejected("only the host can make a session public or private"));
+                }
+                if room.public.map_or(true, |(_, prev)| at > prev) {
+                    room.public = Some((*public, at));
                 }
                 Some(Outcome::Applied)
             }

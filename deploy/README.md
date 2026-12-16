@@ -70,6 +70,12 @@ The free plan sleeps after 15 minutes without traffic (the plugin waits up to 90
 for it to wake) and has no lasting disk, so sessions it kept are forgotten when it restarts.
 For lasting sessions, use a paid plan and add a disk mounted at `/data`.
 
+The same service serves the public directory to web browsers at
+`https://<service>.onrender.com/browse` (and JSON under `/api/`). It's kept in
+`/data/public.log`, so it lasts only as long as that disk does. To hide a session or a
+person, add their id (hex) to `/data/blocked.txt`, one per line (reread every minute),
+or set `FARWIRE_RELAY_BLOCK` in the service's environment (ids separated by commas).
+
 ## Docker
 
     docker build -f deploy/Dockerfile -t farwire-relay .

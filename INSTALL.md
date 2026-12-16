@@ -121,6 +121,12 @@ The session is saved with your project, including the invite secret when you
 started the session or joined with the link. Treat such a project file like
 the invite link itself.
 
+To let anyone listen, the host ticks **Public** in the Meeting card. The session
+then shows up under **Browse public sessions** in everyone's plugin window, and at
+https://farwire-relay.onrender.com/browse for sessions on farwire's public relay.
+People who open it can listen but can't join or change anything. Under **Your
+public profile**, tick **Show me in the browser** so people browsing know who you are.
+
 To hear your own channel with the shared effects, add a second farwire on
 another track in Receive mode and pick your own channel.
 

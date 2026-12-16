@@ -24,6 +24,8 @@ session code, so Mac, Windows and Linux producers can share a session.
 | `core/src/room.rs` | Rooms: ids, invite links, short codes, encryption. |
 | `core/src/bin/relay.rs` | The relay server, including the short-code directory, TLS (`--tls`, `--cert`/`--key` or `--self-signed`) and `--check`. |
 | `core/src/ws.rs` | Relay connections over WebSocket, for relays behind a web host's HTTPS (`wss://`). |
+| `core/src/public.rs` | Public sessions and profiles: signed listings, the relay's directory, and its web pages (`/browse`). |
+| `plugin/src/public.rs` | The plugin's side: browsing, keeping your profile and a public session listed. |
 | `render.yaml` | farwire's public relay as a free Render web service (`deploy/render.Dockerfile`). |
 | `core/src/tls.rs` | TLS for relay connections, split so one thread reads while another writes; which certificates to trust. |
 | `deploy/` | Setting up a public relay: `setup-relay.sh` for a Debian or Ubuntu server, and a Dockerfile. |
@@ -261,6 +263,51 @@ picked up without a restart), and prints the address to put in the plugin
 Live audio still goes through the relay. Direct connections between DAWs for lower
 latency are the next step; the relay stays as the meeting point and history.
 
+## Public sessions and profiles
+
+A host can make a session **public**: tick **Public** in the Meeting card. Everyone in
+the session then sees that it's public. The host's farwire lists it on the session's
+relay, keeps the listing up to date as channels and takes come in, and takes it off when
+**Public** is unticked. Anyone can then find it and **listen**: play every channel and
+take in their own DAW, in Receive or Receive MIDI. They can't join, record, add effects
+or change anything, and they don't appear in the session.
+
+People make themselves known with a **profile**: under **Your public profile**, a name,
+a few lines about yourself, and **Show me in the browser**. It's per computer, the same
+in every project, and published on the public relay.
+
+**Browsing.** **Browse public sessions** in the plugin window searches the public relay:
+people, busiest first (most public sessions, then most collaborators), and sessions,
+newest first, each with **Listen**. The same list is a web page on any relay reached over
+the web: **https://farwire-relay.onrender.com/browse** for farwire's own, with a page for
+each session (who's in it, its channels and takes, and its listen link) and each person
+(their profile, who they've made sessions with, and their public sessions). The same is
+JSON at `/api/browse?q=…`, `/api/sessions/<id>` and `/api/people/<id>`. A listen link
+(`farwire+wss://host/view/<room>#<key>`) pasted into the Join box opens the session to
+listen to.
+
+**What's public, and what isn't.** A listing holds the session's name, who's in it (the
+names they use in the session), its channels, and the room key. The key reads the
+session but isn't an invite: it can't join or sign anything, and the session ignores
+changes from anyone who isn't a member. The host signs the listing and includes the
+session's first op, whose hash is the room id, so only a session's host can list it and
+nobody can list someone else's. Profiles are signed with their owner's identity key.
+Making a session private again takes it off the list, but anyone who already opened it
+keeps the key and can still play what was in it, and what's added later; start a new
+session for anything that must stay private. Members who aren't the host don't choose:
+the badge tells them, and they can leave.
+
+**Relay operators** can hide sessions and people from their relay's directory: `relay
+--block ID` (a room id or a person's id, in hex), `blocked.txt` in the data directory
+(reread every minute), or `FARWIRE_RELAY_BLOCK`. Limits: 200 public sessions per host,
+20,000 per relay, 50,000 profiles; names up to 80 characters, profiles up to 400.
+
+The directory lives with the relay, so on farwire's free Render relay it has the same
+weakness as sessions: a restart forgets it. Hosts' DAWs list their public sessions again
+every 10 minutes while open, and profiles are published again every 30 minutes, but a
+session whose host is gone, and its takes, are lost. Give the relay a disk (below) to
+keep past sessions browsable.
+
 ## Dev server: virtual DAWs
 
     cargo dev
@@ -318,6 +365,8 @@ pages can't drive it.
 - `core/tests/relay_net.rs`: relay addresses and `farwires://` and `farwire+wss://` links, a session over a TLS relay and over WebSockets (plain, and behind an HTTPS proxy like Render's), big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
 - `api.rs` also has `two_computers_through_a_public_relay`, which does nothing unless told its role: CI (`.github/workflows/public-relay.yml`) runs it on two machines at once, a Linux host and a Windows guest, meeting at the public relay on Render. The host starts a session and claims a code; the guest joins with it and is let in; the guest hears the host's guitar and keyboard live, then from the finished takes on its own timeline, and the host hears the guest.
 - `plugin/tests/update.rs`: updating from a release served behind redirects, as GitHub does: both installed formats replaced and files in use moved aside then cleared; a download that doesn't match its checksum, or a release missing a format, changes nothing.
+- `core/tests/public.rs`: only the host can make a session public or list it (a guest's signature, a tampered listing or another room's genesis are refused); profiles signed by someone else are refused; the directory searches, ranks people, refuses older copies, withdraws, survives a restart and honours `blocked.txt`; through a real relay, someone finds a public session, listens to its whole take, and can't change anything; the web pages escape what people typed and carry the listen link.
+- `plugin/tests/public.rs`: through plugin instances: the host ticks Public and the listing appears, a guest sees the badge, a third instance opens it with the listen link and plays a take on its timeline without appearing or changing anything, unticking takes it down; a profile is shown and taken down.
 - `plugin/tests/sharing.rs`: the dev session opened to the network (someone joins at this computer's network address), moved to a public TLS relay with its history (someone joins there and sees everything; the Virtual DAW and the short code follow), and brought back to this computer.
 - `core/tests/plugin_support.rs`: block effects match whole-take renders, resampling, display names, two instances with one key, relay dedupe and restart, disconnect detection.
 - `core/tests/feature.rs`: serving and swapping features over HTTP and by file, refused swaps, the reverb's tail, banner messages (set, clear, caps, by file), write and read tokens, HTTPS with a self-signed certificate, untrusted certificates and mixed schemes refused.
@@ -557,6 +606,10 @@ and automated tests. A session saved in the project always wins.
   keeps listening on the relay can still decrypt later traffic. Their changes
   are refused, but rotating the key is still to do.
 - Short-code lookups are only slowed down (250 ms each), not rate-limited per address.
+- Public sessions: a public session's key can't be taken back (see above); publishing
+  isn't rate-limited per address beyond the size limits; the directory is only as lasting
+  as the relay's storage; and there's no reporting or moderation beyond the relay
+  operator's block list.
 - Changing an effect re-renders that channel's finished takes on the network
   thread. That is fine for takes minutes long, but not for hour-long ones.
 

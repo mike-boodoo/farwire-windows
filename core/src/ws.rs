@@ -5,6 +5,7 @@
 //! messages; message boundaries mean nothing. Clients ping every 25 seconds so proxies
 //! don't close a quiet connection.
 
+pub use crate::public::{WebReply, WebRequest};
 use rand::RngCore;
 use std::io::{self, Read, Write};
 use std::sync::{Arc, Mutex, Weak};
@@ -239,13 +240,43 @@ pub enum Incoming {
 }
 
 /// Answers the HTTP request on a new connection: a WebSocket upgrade becomes a socket;
-/// anything else gets a short page saying what this is.
-pub fn accept(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>, trust_forwarded: bool) -> io::Result<Incoming> {
+/// anything else is a web page, which `web` writes.
+pub fn accept(
+    mut reader: Box<dyn Read + Send>,
+    mut writer: Box<dyn Write + Send>,
+    trust_forwarded: bool,
+    web: &dyn Fn(&WebRequest) -> WebReply,
+) -> io::Result<Incoming> {
     let req = read_headers(&mut reader)?;
     let upgrade = header(&req, "Upgrade").map_or(false, |v| v.eq_ignore_ascii_case("websocket"));
     let Some(key) = header(&req, "Sec-WebSocket-Key").filter(|_| upgrade) else {
-        let body = "farwire relay: connect a DAW to wss:// at this address\n";
-        write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+        let mut first = req.lines().next().unwrap_or("").split_whitespace();
+        let (method, target) = (first.next().unwrap_or(""), first.next().unwrap_or("/"));
+        let https = trust_forwarded && header(&req, "X-Forwarded-Proto").map_or(false, |p| p.eq_ignore_ascii_case("https"));
+        let reply = web(&WebRequest { method, target, host: header(&req, "Host"), https });
+        let reason = match reply.status {
+            200 => "OK",
+            302 => "Found",
+            404 => "Not Found",
+            405 => "Method Not Allowed",
+            _ => "Error",
+        };
+        let mut head = format!(
+            "HTTP/1.1 {} {reason}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-cache\r\n\
+X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'\r\n",
+            reply.status,
+            reply.content_type,
+            reply.body.len()
+        );
+        if let Some(loc) = &reply.location {
+            head.push_str(&format!("Location: {loc}\r\n"));
+        }
+        head.push_str("\r\n");
+        writer.write_all(head.as_bytes())?;
+        if method != "HEAD" {
+            writer.write_all(reply.body.as_bytes())?;
+        }
         writer.flush()?;
         return Ok(Incoming::Answered);
     };

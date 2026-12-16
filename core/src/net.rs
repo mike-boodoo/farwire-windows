@@ -7,6 +7,7 @@
 //! traffic out.
 
 use crate::peer::{Frame, Peer};
+use crate::public::{BrowseResult, PublicDirectory, PublicSession, SignedProfile, WebReply, WebRequest};
 use crate::room::RoomId;
 use crate::tls::ServerTls;
 use std::collections::{HashMap, HashSet};
@@ -327,6 +328,8 @@ pub struct Relay {
     next_id: AtomicU64,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
     max_per_ip: AtomicUsize,
+    /// Public sessions and profiles, for browsing.
+    public: Mutex<PublicDirectory>,
 }
 
 impl Relay {
@@ -337,11 +340,22 @@ impl Relay {
         Arc::new(Self {
             rooms: Mutex::default(),
             directory: Mutex::new(Directory::open(data_dir.as_deref())),
+            public: Mutex::new(PublicDirectory::open(data_dir.as_deref())),
             data_dir,
             next_id: AtomicU64::new(0),
             per_ip: Mutex::default(),
             max_per_ip: AtomicUsize::new(0),
         })
+    }
+
+    /// Hides these sessions and people (room ids or actors) from the public directory.
+    pub fn block(&self, ids: impl IntoIterator<Item = [u8; 32]>) {
+        self.public.lock().unwrap().block(ids);
+    }
+
+    /// Answers a web request: the public directory's pages.
+    pub fn web(&self, req: &WebRequest) -> WebReply {
+        crate::public::web(&mut self.public.lock().unwrap(), req)
     }
 
     /// At most this many connections at once from one IP address (0: no limit).
@@ -390,7 +404,7 @@ impl Relay {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let Ok(conn) = Conn::plain(stream) else { return };
                 let peer = conn.socket.peer_addr().ok().map(|a| a.ip());
-                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded) else {
+                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded, &|req| relay.web(req)) else {
                     let _ = conn.socket.shutdown(std::net::Shutdown::Both);
                     return;
                 };
@@ -434,6 +448,24 @@ impl Relay {
                 thread::sleep(LOOKUP_DELAY);
                 let room = crate::room::normalize_code(&code).and_then(|c| self.directory.lock().unwrap().live(&c));
                 let _ = conn.writer.write_all(&encode(&Frame::Resolved { room }));
+                let _ = conn.writer.flush();
+                return;
+            }
+            Ok(Frame::PublishSession(s)) => {
+                let r = self.public.lock().unwrap().publish_session(s, crate::public::now_ms());
+                let _ = conn.writer.write_all(&encode(&ack(r)));
+                let _ = conn.writer.flush();
+                return;
+            }
+            Ok(Frame::PublishProfile(p)) => {
+                let r = self.public.lock().unwrap().publish_profile(p, crate::public::now_ms());
+                let _ = conn.writer.write_all(&encode(&ack(r)));
+                let _ = conn.writer.flush();
+                return;
+            }
+            Ok(Frame::Browse { query }) => {
+                let found = self.public.lock().unwrap().browse(&query);
+                let _ = conn.writer.write_all(&encode(&Frame::Browsed(found)));
                 let _ = conn.writer.flush();
                 return;
             }
@@ -511,6 +543,13 @@ impl Relay {
             r.members.retain(|m| m.id != id);
         }
         let _ = socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+fn ack(r: Result<(), String>) -> Frame {
+    match r {
+        Ok(()) => Frame::Ack { ok: true, why: String::new() },
+        Err(why) => Frame::Ack { ok: false, why },
     }
 }
 
@@ -664,6 +703,43 @@ impl Client {
         match Self::one_shot(addr, &Frame::Lookup { code: code.to_string() })? {
             Frame::Resolved { room } => Ok(room),
             _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply")),
+        }
+    }
+
+    /// Lists, updates or withdraws a public session on this relay. `Ok(Err(why))`: the relay refused it.
+    pub fn publish_session(addr: &str, session: &PublicSession) -> io::Result<Result<(), String>> {
+        Self::acked(Self::one_shot(addr, &Frame::PublishSession(session.clone())))
+    }
+
+    /// Publishes (or takes down) a profile on this relay. `Ok(Err(why))`: the relay refused it.
+    pub fn publish_profile(addr: &str, profile: &SignedProfile) -> io::Result<Result<(), String>> {
+        Self::acked(Self::one_shot(addr, &Frame::PublishProfile(profile.clone())))
+    }
+
+    /// Public sessions and people on this relay matching `query` (empty: all).
+    pub fn browse(addr: &str, query: &str) -> io::Result<BrowseResult> {
+        match Self::one_shot(addr, &Frame::Browse { query: query.to_string() }) {
+            Ok(Frame::Browsed(r)) => Ok(r),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply")),
+            Err(e) => Err(Self::older_relay(e)),
+        }
+    }
+
+    fn acked(reply: io::Result<Frame>) -> io::Result<Result<(), String>> {
+        match reply {
+            Ok(Frame::Ack { ok: true, .. }) => Ok(Ok(())),
+            Ok(Frame::Ack { why, .. }) => Ok(Err(why)),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply")),
+            Err(e) => Err(Self::older_relay(e)),
+        }
+    }
+
+    /// A relay from before public sessions closes the connection on frames it doesn't know.
+    fn older_relay(e: io::Error) -> io::Error {
+        if e.kind() == io::ErrorKind::UnexpectedEof {
+            io::Error::new(io::ErrorKind::Unsupported, "this relay doesn't support public sessions yet (it needs updating)")
+        } else {
+            e
         }
     }
 

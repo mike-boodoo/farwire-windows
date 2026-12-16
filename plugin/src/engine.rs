@@ -80,6 +80,8 @@ pub struct Engine {
     last_profile_try: Instant,
     code_registered: bool,
     next_code_try: Instant,
+    /// Host of a public session: keeps its listing on the relay.
+    lister: crate::public::SessionLister,
 
     rec_take: Option<OpId>,
     /// The audio thread is recording but the take couldn't start yet (still joining the
@@ -136,6 +138,7 @@ impl Engine {
             last_profile_try: now - Duration::from_secs(10),
             code_registered: false,
             next_code_try: now,
+            lister: crate::public::SessionLister::default(),
             rec_take: None,
             rec_waiting: None,
             rec_params: None,
@@ -279,16 +282,18 @@ impl Engine {
     }
 
     fn reset_replica(&mut self) {
-        let (room_hex, secret) = {
+        let (room_hex, secret, view_key) = {
             let c = self.config.read();
-            (c.room.trim().to_string(), c.secret.trim().to_string())
+            (c.room.trim().to_string(), c.secret.trim().to_string(), c.view_key.trim().to_string())
         };
         let identity = Identity::from_secret(&self.secret);
-        self.peer = match room::parse_room_hex(&room_hex) {
-            Some(id) => Peer::open_room(identity, id, room::unb32(&secret)),
-            None => Peer::with_identity(identity),
+        self.peer = match (room::parse_room_hex(&room_hex), room::unb32(&view_key)) {
+            (Some(id), Some(key)) => Peer::view_room(identity, id, key),
+            (Some(id), None) => Peer::open_room(identity, id, room::unb32(&secret)),
+            (None, _) => Peer::with_identity(identity),
         };
         self.code_registered = false;
+        self.lister = crate::public::SessionLister::default();
         self.clip_cache.clear();
         self.timeline_key = None;
         self.live = None;
@@ -328,6 +333,14 @@ impl Engine {
             let c = self.config.read();
             (c.relay.trim().to_string(), c.room.clone(), c.code.clone())
         };
+        if self.peer.is_host() && self.peer.room_status() == RoomStatus::Member {
+            let public = self.peer.session.room.as_ref().and_then(|r| r.public.map(|(p, _)| p));
+            let (peer, id) = (&self.peer, Identity::from_secret(&self.secret));
+            self.lister.upkeep(&relay, public, peer.session.version, |public| {
+                let (genesis, listing) = farwire::public::Listing::of(peer, public)?;
+                Some(farwire::public::PublicSession::sign(&id, genesis, &listing))
+            });
+        }
         if self.peer.is_host() && !code.is_empty() && !self.code_registered && Instant::now() >= self.next_code_try {
             let Some(room_id) = room::parse_room_hex(&room_hex) else { return };
             match Client::register(&relay, &code, room_id) {
@@ -354,6 +367,7 @@ impl Engine {
             c.room_name = name;
             c.secret = room::b32(&invite.secret);
             c.code = room::new_code();
+            c.view_key.clear();
             c.clear_channels();
         }
         self.reset_replica();
@@ -374,6 +388,19 @@ impl Engine {
                 c.room_name.clear();
                 c.secret = room::b32(&invite.secret);
                 c.code.clear();
+                c.view_key.clear();
+                c.clear_channels();
+            }
+            Ok(JoinTarget::View(view)) => {
+                let mut c = self.config.write();
+                if !view.relay.is_empty() {
+                    c.relay = view.relay.clone();
+                }
+                c.room = room::room_hex(&view.room);
+                c.room_name.clear();
+                c.secret.clear();
+                c.code.clear();
+                c.view_key = room::b32(&view.key);
                 c.clear_channels();
             }
             Ok(JoinTarget::Code { relay, code }) => {
@@ -390,6 +417,7 @@ impl Engine {
                         c.room_name.clear();
                         c.secret.clear();
                         c.code = code;
+                        c.view_key.clear();
                         c.clear_channels();
                     }
                     Ok(None) => self.status = format!("no session with code {code} on {relay}"),
@@ -412,6 +440,7 @@ impl Engine {
         c.room_name.clear();
         c.secret.clear();
         c.code.clear();
+        c.view_key.clear();
         c.clear_channels();
     }
 
@@ -512,6 +541,11 @@ impl Engine {
                 Cmd::SetPrintGain(db) => {
                     if let Some(ch) = focus {
                         let _ = self.peer.set_print_gain(ch, db);
+                    }
+                }
+                Cmd::SetPublic(public) => {
+                    if let Err(why) = self.peer.set_public(public) {
+                        self.status = why.to_string();
                     }
                 }
             }
@@ -921,6 +955,7 @@ impl Engine {
                 RoomStatus::Member if self.peer.is_host() => "you're the host".into(),
                 RoomStatus::Member => "you're in".into(),
                 RoomStatus::Removed => "the host removed you from this session".into(),
+                RoomStatus::Viewing => "listening to a public session".into(),
                 RoomStatus::Unscoped => String::new(),
             };
             let mut members = Vec::new();
@@ -954,6 +989,9 @@ impl Engine {
                 members,
                 removed,
                 knocks: self.peer.knocks.iter().map(|(a, n)| (*a, n.clone())).collect(),
+                is_public: self.peer.is_public(),
+                viewing: self.peer.is_viewer(),
+                publish_status: if self.peer.is_host() { self.lister.status() } else { String::new() },
             }
         });
         let mut snap = Snapshot {

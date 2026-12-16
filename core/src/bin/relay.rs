@@ -3,7 +3,7 @@
 //!
 //! ```text
 //! relay [ADDR] [--data DIR] [--tls ADDR (--cert FILE --key FILE | --self-signed NAME)]
-//!       [--ws ADDR [--trust-forwarded]] [--no-plain] [--max-per-ip N]
+//!       [--ws ADDR [--trust-forwarded]] [--no-plain] [--max-per-ip N] [--block ID]...
 //! relay --check RELAY
 //! ```
 use farwire::net::{Client, Relay};
@@ -27,11 +27,16 @@ usage: relay [ADDR] [options]
                        with FARWIRE_RELAY_CA=relay-cert.pem
   --ws ADDR            also take WebSocket connections on plain HTTP here, for a web host
                        that puts its own HTTPS in front (Render, Fly, a reverse proxy);
-                       DAWs connect as wss://host. Other web requests get a short page.
+                       DAWs connect as wss://host. Web browsers get the public directory:
+                       /browse lists public sessions and people (also /api/browse as JSON)
   --trust-forwarded    behind such a proxy: limit connections by the address in
                        X-Forwarded-For, not the proxy's
   --no-plain           no plain TCP listener (TLS and/or WebSocket only)
   --max-per-ip N       at most N connections at once from one address (default 64; 0: no limit)
+  --block ID           hide a public session (its room id) or a person (their id), in hex,
+                       from the public directory; repeat for more. Also read, every minute,
+                       from blocked.txt in the data directory (one per line) and from
+                       FARWIRE_RELAY_BLOCK (separated by commas)
   --check RELAY        see whether a relay answers, e.g. --check tls://relay.example.com
 
 DAWs reach a plain relay as host:7447, a TLS relay as tls://host (port 443) or
@@ -49,6 +54,7 @@ fn main() {
     let mut max_per_ip = 64usize;
     let mut ws_addr = None;
     let mut trust_forwarded = false;
+    let mut blocked = Vec::new();
     let mut args = std::env::args().skip(1);
     let need = |v: Option<String>, flag: &str| v.unwrap_or_else(|| fail(&format!("{flag} needs a value")));
     while let Some(a) = args.next() {
@@ -62,6 +68,10 @@ fn main() {
             "--ws" => ws_addr = Some(need(args.next(), "--ws")),
             "--trust-forwarded" => trust_forwarded = true,
             "--max-per-ip" => max_per_ip = need(args.next(), "--max-per-ip").parse().unwrap_or_else(|_| fail("--max-per-ip needs a number")),
+            "--block" => {
+                let id = need(args.next(), "--block");
+                blocked.push(farwire::room::parse_room_hex(id.trim()).unwrap_or_else(|| fail("--block needs a 64-character hex id")));
+            }
             "--check" => return check(&need(args.next(), "--check")),
             "-h" | "--help" => return println!("{USAGE}"),
             other if other.starts_with('-') => fail(&format!("unknown option {other}")),
@@ -102,6 +112,7 @@ fn main() {
 
     let relay = Relay::new(data.clone());
     relay.set_max_connections_per_ip(max_per_ip);
+    relay.block(blocked);
     match &data {
         Some(d) => println!("storing sessions in {}", d.display()),
         None => println!("sessions are kept in memory only (add --data DIR to keep them)"),

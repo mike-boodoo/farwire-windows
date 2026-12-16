@@ -149,6 +149,19 @@ impl Invite {
 
 /// A link with a short code: `farwire://relay:7447/c/482-913-0571`. People who join
 /// with it knock and wait for the host.
+/// A link that opens a public session to listen to it: the room and its key, no invite.
+pub fn view_link(relay: &str, room: &RoomId, key: &RoomKey) -> String {
+    format!("{}/view/{}#{}", relay_prefix(relay), room_hex(room), b32(key))
+}
+
+/// What a view link names: where a public session is, and the key that reads it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct View {
+    pub relay: String,
+    pub room: RoomId,
+    pub key: RoomKey,
+}
+
 pub fn code_link(relay: &str, code: &str) -> String {
     format!("{}/c/{code}", relay_prefix(relay))
 }
@@ -172,6 +185,8 @@ pub enum JoinTarget {
     Invite(Invite),
     /// A short code, optionally with the relay it lives on.
     Code { relay: Option<String>, code: String },
+    /// A public session to listen to, from a view link.
+    View(View),
 }
 
 pub fn parse_join(input: &str) -> Result<JoinTarget, &'static str> {
@@ -206,6 +221,11 @@ pub fn parse_join(input: &str) -> Result<JoinTarget, &'static str> {
     if let Some(code) = tail.strip_prefix("c/") {
         let code = normalize_code(code).ok_or("that code should be 10 digits")?;
         return Ok(JoinTarget::Code { relay: Some(relay.to_string()), code });
+    }
+    if let Some(hex) = tail.strip_prefix("view/") {
+        let room = parse_room_hex(hex.trim_end_matches('/')).ok_or("the room id in the link is damaged")?;
+        let key = fragment.and_then(unb32).ok_or("the link is missing its key (the part after #)")?;
+        return Ok(JoinTarget::View(View { relay: relay.to_string(), room, key }));
     }
     let room = parse_room_hex(tail.trim_end_matches('/')).ok_or("the room id in the link is damaged")?;
     let secret = fragment.and_then(unb32).ok_or("the link is missing its secret (the part after #)")?;

@@ -16,6 +16,7 @@ pub mod midi;
 pub mod module;
 pub mod net;
 pub mod peer;
+pub mod public;
 pub mod reverb;
 pub mod room;
 pub mod tls;

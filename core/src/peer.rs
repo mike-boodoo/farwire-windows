@@ -34,6 +34,15 @@ pub enum Frame {
     Midi { take: OpId, first: u64, events: Vec<MidiEvent> },
     /// The complete event list of a finished MIDI take, identified by its hash.
     MidiBlob { hash: [u8; 32], events: Vec<MidiEvent> },
+    /// Public directory: list, update or withdraw a public session (host only). Answered with `Ack`.
+    PublishSession(crate::public::PublicSession),
+    /// Public directory: publish or take down your profile. Answered with `Ack`.
+    PublishProfile(crate::public::SignedProfile),
+    /// Whether the relay took what was published, and if not, why.
+    Ack { ok: bool, why: String },
+    /// Public directory: public sessions and people matching `query`. Answered with `Browsed`.
+    Browse { query: String },
+    Browsed(crate::public::BrowseResult),
 }
 
 pub struct TakeAudio {
@@ -70,6 +79,8 @@ pub enum RoomStatus {
     NotJoined,
     Member,
     Removed,
+    /// Reading and listening to a public session, without joining it.
+    Viewing,
 }
 
 pub struct RoomCtx {
@@ -77,6 +88,8 @@ pub struct RoomCtx {
     pub key: Option<RoomKey>,
     /// Present for the host and anyone who joined with the invite link.
     pub secret: Option<Secret>,
+    /// Only reading a public session: never joins, knocks or makes changes.
+    pub viewer: bool,
 }
 
 /// Cap on encrypted frames held while waiting for the room key.
@@ -146,7 +159,7 @@ impl Peer {
         let genesis = peer.id.sign(&genesis_op);
         let room_id = room::room_id_of(&genesis);
         peer.session = Session::for_room(room_id);
-        peer.room = Some(RoomCtx { id: room_id, key: Some(room::room_key(&secret)), secret: Some(secret) });
+        peer.room = Some(RoomCtx { id: room_id, key: Some(room::room_key(&secret)), secret: Some(secret), viewer: false });
         peer.session.apply(&genesis);
         let frame = peer.wire(Frame::Op(genesis), true);
         peer.authored.push(frame.clone());
@@ -160,8 +173,33 @@ impl Peer {
     pub fn open_room(id: Identity, room_id: RoomId, secret: Option<Secret>) -> Self {
         let mut peer = Self::with_identity(id);
         peer.session = Session::for_room(room_id);
-        peer.room = Some(RoomCtx { id: room_id, key: secret.as_ref().map(room::room_key), secret });
+        peer.room = Some(RoomCtx { id: room_id, key: secret.as_ref().map(room::room_key), secret, viewer: false });
         peer
+    }
+
+    /// Opens a public session to read and listen to, with the room key its listing gives.
+    /// The peer never joins: the key can read the room but proves nothing, and the
+    /// session ignores changes from anyone who isn't a member.
+    pub fn view_room(id: Identity, room_id: RoomId, key: RoomKey) -> Self {
+        let mut peer = Self::with_identity(id);
+        peer.session = Session::for_room(room_id);
+        peer.room = Some(RoomCtx { id: room_id, key: Some(key), secret: None, viewer: true });
+        peer
+    }
+
+    /// Only reading a public session (see `view_room`).
+    pub fn is_viewer(&self) -> bool {
+        self.room.as_ref().map_or(false, |r| r.viewer)
+    }
+
+    /// Host: list the session publicly, or take it off the list.
+    pub fn set_public(&mut self, public: bool) -> Result<OpId, &'static str> {
+        self.local(Body::SetPublic { public })
+    }
+
+    /// The host has listed this session publicly.
+    pub fn is_public(&self) -> bool {
+        self.session.room.as_ref().map_or(false, |r| r.is_public())
     }
 
     pub fn room_status(&self) -> RoomStatus {
@@ -175,6 +213,9 @@ impl Peer {
         }
         if self.session.room.is_none() {
             return RoomStatus::Loading;
+        }
+        if room.viewer {
+            return RoomStatus::Viewing;
         }
         if self.session.is_member(&me) {
             RoomStatus::Member
@@ -193,6 +234,9 @@ impl Peer {
     /// `name` is shown to the host when knocking.
     pub fn ensure_membership(&mut self, name: &str) {
         let Some(room) = &self.room else { return };
+        if room.viewer {
+            return;
+        }
         let room_id = room.id;
         match self.room_status() {
             RoomStatus::NotJoined if !self.join_sent => {
@@ -266,6 +310,9 @@ impl Peer {
 
     /// Makes, signs and applies a local op. Nothing is sent if our own rules reject it.
     fn local(&mut self, body: Body) -> Result<OpId, &'static str> {
+        if self.is_viewer() {
+            return Err("you're listening to a public session; join it to make changes");
+        }
         if self.room.as_ref().map_or(false, |r| r.key.is_none()) {
             return Err("not admitted to the room yet");
         }

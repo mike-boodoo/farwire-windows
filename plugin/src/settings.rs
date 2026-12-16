@@ -1,5 +1,5 @@
 //! Settings for every farwire instance on this computer (not saved in projects):
-//! the public relay new sessions use, and who can join the dev session.
+//! the public relay new sessions use, who can join the dev session, and your public profile.
 //!
 //! Kept as `key = value` lines in `settings.txt` next to the identity key, or in the file
 //! `FARWIRE_SETTINGS` names.
@@ -21,6 +21,13 @@ pub struct Settings {
     pub public_relay: String,
     /// Who can join the dev session: `this-computer`, `network` or `internet`.
     pub share: String,
+    /// The public profile people see when browsing (see `crate::public`).
+    pub profile_name: String,
+    pub bio: String,
+    /// Show the profile in the public relay's list of people.
+    pub show_profile: bool,
+    /// The public relay was last told to show it, so turning it off must take it down.
+    pub profile_shown: bool,
 }
 
 static LOCK: Mutex<()> = Mutex::new(());
@@ -55,6 +62,10 @@ fn read() -> Settings {
         match k.trim() {
             "public_relay" => s.public_relay = v,
             "share" => s.share = v,
+            "profile_name" => s.profile_name = v,
+            "bio" => s.bio = v.replace("\\n", "\n"),
+            "show_profile" => s.show_profile = v == "yes",
+            "profile_shown" => s.profile_shown = v == "yes",
             _ => {}
         }
     }
@@ -71,10 +82,16 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> bool {
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
+    let yes = |b: bool| if b { "yes" } else { "no" };
+    let line = |v: &str| v.replace(['\r', '\n'], " ").trim().to_string();
     let text = format!(
-        "# farwire settings for this computer\npublic_relay = {}\nshare = {}\n",
-        s.public_relay.trim(),
-        s.share.trim()
+        "# farwire settings for this computer\npublic_relay = {}\nshare = {}\nprofile_name = {}\nbio = {}\nshow_profile = {}\nprofile_shown = {}\n",
+        line(&s.public_relay),
+        line(&s.share),
+        line(&s.profile_name),
+        s.bio.trim().replace('\r', "").replace('\n', "\\n"),
+        yes(s.show_profile),
+        yes(s.profile_shown),
     );
     std::fs::write(p, text).is_ok()
 }

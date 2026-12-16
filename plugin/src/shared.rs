@@ -86,6 +86,10 @@ pub struct Config {
     /// Saved with the project, like the invite secret.
     #[serde(default)]
     pub feature_token: String,
+    /// Listening to a public session: the key from its listing (base32). Empty otherwise.
+    /// It reads the session but can't join it or change it.
+    #[serde(default)]
+    pub view_key: String,
 }
 
 impl Config {
@@ -243,6 +247,8 @@ pub enum Cmd {
     SetFxParam { fx: OpId, param: String, value: f32 },
     RemoveFx(OpId),
     SetPrintGain(f32),
+    /// Host: list the session publicly, or take it off the list.
+    SetPublic(bool),
 }
 
 #[derive(Clone, Debug)]
@@ -299,6 +305,12 @@ pub struct RoomView {
     pub removed: Vec<String>,
     /// People knocking (host only): who and the name they gave.
     pub knocks: Vec<(Actor, String)>,
+    /// The host has made the session public.
+    pub is_public: bool,
+    /// Only listening to a public session.
+    pub viewing: bool,
+    /// Host: what listing it on the relay last said.
+    pub publish_status: String,
 }
 
 /// What the editor draws. Rebuilt by the network thread a few times a second.

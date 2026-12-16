@@ -32,11 +32,22 @@ struct Ui {
     /// The public relay box, and what saving it said.
     public_relay: String,
     public_note: String,
+    /// The Browse section's search box, and whether it has searched since the window opened.
+    browse_query: String,
+    browsed: bool,
+    /// Listen was clicked while in a session: (the listen link, the session's name), waiting for a yes.
+    pending_listen: Option<(String, String)>,
+    /// The profile boxes, and what saving said.
+    profile_name: String,
+    profile_bio: String,
+    profile_show: bool,
+    profile_note: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
 const AMBER: Color32 = Color32::from_rgb(230, 170, 60);
 const RED: Color32 = Color32::from_rgb(230, 80, 80);
+const BLUE: Color32 = Color32::from_rgb(120, 170, 240);
 
 pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn Editor>> {
     let srgb = match crate::gl_probe::probe() {
@@ -52,6 +63,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         }
     };
     crate::update::start();
+    crate::public::start_profile();
+    let profile = crate::settings::load();
     let state = Ui {
         params: params.clone(),
         shared,
@@ -68,6 +81,13 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         feature_token: String::new(),
         public_relay: crate::settings::public_relay().unwrap_or_default(),
         public_note: String::new(),
+        browse_query: String::new(),
+        browsed: false,
+        pending_listen: None,
+        profile_name: profile.profile_name.clone(),
+        profile_bio: profile.bio.clone(),
+        profile_show: profile.show_profile,
+        profile_note: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -89,6 +109,9 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             ui.channel_name = c.channel_name.clone();
             ui.feature_server = c.feature_server.clone();
             ui.feature_token = c.feature_token.clone();
+            if ui.profile_name.trim().is_empty() {
+                ui.profile_name = c.display_name.clone();
+            }
         },
         |ctx, setter, ui| {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -181,7 +204,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                     }
                 }
             });
-            ui.label(RichText::new("A link lets you straight in. A code asks the host first.").weak());
+            ui.label(RichText::new("A link lets you straight in. A code asks the host first. A listen link from Browse opens a public session to listen to.").weak());
         }
         Some(room) => {
             let color = if room.is_member && snap.connected { GREEN } else if snap.connected { AMBER } else { RED };
@@ -266,9 +289,11 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             if !room.removed.is_empty() {
                 ui.label(RichText::new(format!("Removed: {}", room.removed.join(", "))).weak());
             }
+            draw_public(ui, st, &room);
             let relay = st.params.config.read().relay.clone();
             let dev_session = crate::devenv::running().map_or(false, |d| d.is_local(&relay));
             match reach(&relay) {
+                _ if room.viewing => {}
                 Reach::ThisComputer => {
                     ui.label(RichText::new(if dev_session {
                         "Only DAWs on this computer can join. To play with someone on another computer, choose who can join under Development environment."
@@ -286,12 +311,15 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                     save_identity(st);
                     st.shared.send(Cmd::Reconnect);
                 }
-                if ui.button("Leave session").clicked() {
+                if ui.button(if room.viewing { "Stop listening" } else { "Leave session" }).clicked() {
                     st.shared.send(Cmd::Leave);
                 }
             });
         }
     });
+
+    draw_browse(ui, st, &snap);
+    draw_profile(ui, st);
 
     // ---- the development environment: local relay and the virtual mixer ----
     draw_dev_env(ui, st, &snap);
@@ -353,10 +381,16 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
     });
 
     match &snap.room {
-        Some(room) if room.is_member => {}
+        Some(room) if room.is_member || room.viewing => {}
         _ => return,
     }
     ui.separator();
+    if snap.room.as_ref().map_or(false, |r| r.viewing) && params.mode.value().is_send() {
+        ui.label(
+            RichText::new("You're listening to a public session, so there's nothing to send. Choose Receive or Receive MIDI to play its channels.")
+                .color(AMBER),
+        );
+    }
 
     // ---- mode ----
     let mode = params.mode.value();
@@ -689,6 +723,222 @@ fn channel_label(c: &crate::shared::ChannelView) -> String {
 /// Reads text from the system clipboard. Clicking a button works even in DAWs that
 /// keep the keyboard to themselves, so pasting never depends on typing.
 /// A titled box, full width.
+/// The session's public state: the host's switch, a badge for everyone else, and what
+/// listening means for someone who opened it from Browse.
+fn draw_public(ui: &mut egui::Ui, st: &mut Ui, room: &crate::shared::RoomView) {
+    if room.viewing {
+        ui.label(RichText::new("You're listening to a public session. You can play its channels and takes, but you can't join it or change anything.").color(BLUE));
+        return;
+    }
+    if room.is_host && room.is_member {
+        ui.horizontal(|ui| {
+            let mut public = room.is_public;
+            let r = ui.checkbox(&mut public, "Public").on_hover_text(
+                "Anyone can find this session in the browser and listen to it. They can't join it or change anything.",
+            );
+            if r.changed() {
+                st.shared.send(Cmd::SetPublic(public));
+            }
+            if room.is_public {
+                ui.label(RichText::new("listed for anyone to browse and listen").color(BLUE));
+            } else {
+                ui.label(RichText::new("only people you invite").weak());
+            }
+        });
+        if room.is_public {
+            ui.label(
+                RichText::new(
+                    "People browsing see its name, who's in it, and its channels, and can listen to every take. \
+                     Making it private again takes it off the list, but anyone who already opened it can still play what was in it.",
+                )
+                .weak(),
+            );
+            let relay = st.params.config.read().relay.clone();
+            if !matches!(reach(&relay), Reach::Anywhere) {
+                ui.label(RichText::new("Only computers that can reach this relay can browse it. Move the session to a public relay (Development environment, \u{201c}Anyone\u{201d}) to list it for everyone.").color(AMBER));
+            }
+            if !room.publish_status.is_empty() {
+                ui.label(RichText::new(&room.publish_status).weak());
+            }
+        }
+    } else if room.is_public {
+        ui.label(RichText::new("This session is public: anyone can browse it and listen to its takes.").color(BLUE));
+    }
+}
+
+/// Public sessions and people on the public relay.
+fn draw_browse(ui: &mut egui::Ui, st: &mut Ui, snap: &crate::shared::Snapshot) {
+    let open = egui::CollapsingHeader::new("Browse public sessions").default_open(false).show(ui, |ui| {
+        if !st.browsed {
+            st.browsed = true;
+            crate::public::browse("");
+        }
+        let view = crate::public::browse_view();
+        ui.horizontal(|ui| {
+            let search = ui.add(egui::TextEdit::singleline(&mut st.browse_query).hint_text("search sessions, channels, people").desired_width(220.0));
+            let enter = search.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.button("Search").clicked() || enter {
+                crate::public::browse(&st.browse_query);
+            }
+            if view.loading {
+                ui.spinner();
+            }
+            if let Some(url) = view.relay.as_deref().and_then(|r| crate::public::web_url(r, "/browse")) {
+                ui.hyperlink_to("Open in your web browser", url);
+            }
+        });
+        if !view.error.is_empty() {
+            ui.label(RichText::new(&view.error).color(AMBER));
+        }
+        if let Some((link, name)) = st.pending_listen.clone() {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("Leave \u{201c}{name}\u{201d} to listen? Copy its invite link first if you want to come back.")).color(AMBER));
+                if ui.button("Leave and listen").clicked() {
+                    st.shared.send(Cmd::Join(link.clone()));
+                    st.pending_listen = None;
+                }
+                if ui.small_button("Cancel").clicked() {
+                    st.pending_listen = None;
+                }
+            });
+        }
+        let Some(result) = &view.result else { return };
+        let relay = view.relay.clone().unwrap_or_default();
+        ui.label(RichText::new("People").strong());
+        if result.people.is_empty() {
+            ui.label(RichText::new("Nobody has a public profile here yet. Turn on Show me in the browser under Your public profile.").weak());
+        }
+        for p in result.people.iter().take(12) {
+            ui.horizontal(|ui| {
+                let name = RichText::new(&p.profile.name).strong();
+                match crate::public::web_url(&relay, &format!("/people/{}", farwire::room::room_hex(&p.profile.actor))) {
+                    Some(url) => {
+                        ui.hyperlink_to(name, url);
+                    }
+                    None => {
+                        ui.label(name);
+                    }
+                }
+                ui.label(RichText::new(format!("{} public session{} · {} collaborator{}", p.sessions, s_if(p.sessions), p.collaborators, s_if(p.collaborators))).weak());
+            });
+            if !p.profile.bio.is_empty() {
+                let bio: String = p.profile.bio.chars().take(140).collect();
+                ui.label(RichText::new(bio).weak().size(12.0));
+            }
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("Public sessions").strong());
+        if result.sessions.is_empty() {
+            ui.label(RichText::new("None yet. A host lists one with the Public switch in the Meeting card.").weak());
+        }
+        let now = farwire::public::now_ms() / 1000;
+        let current = st.params.config.read().room.clone();
+        for e in &result.sessions {
+            let l = &e.listing;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&l.name).strong());
+                let takes: u32 = l.channels.iter().map(|c| c.takes).sum();
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {} channel{} · {} take{} · {}",
+                        l.members.first().map(|(_, n)| n.as_str()).unwrap_or(""),
+                        l.channels.len(),
+                        s_if(l.channels.len() as u32),
+                        takes,
+                        s_if(takes),
+                        ago(now, e.last_update)
+                    ))
+                    .weak(),
+                );
+            });
+            ui.horizontal(|ui| {
+                let here = farwire::room::room_hex(&l.room) == current;
+                if here {
+                    ui.label(RichText::new("you're in this one").weak());
+                } else if ui.button("Listen").on_hover_text("Open it in this farwire to play its channels; you can't change anything").clicked() {
+                    let link = l.view_link(&relay);
+                    match &snap.room {
+                        Some(r) if !r.viewing => st.pending_listen = Some((link, r.name.clone())),
+                        _ => st.shared.send(Cmd::Join(link)),
+                    }
+                }
+                if ui.small_button("Copy listen link").clicked() {
+                    ui.ctx().copy_text(l.view_link(&relay));
+                }
+                if let Some(url) = crate::public::web_url(&relay, &format!("/sessions/{}", farwire::room::room_hex(&l.room))) {
+                    ui.hyperlink_to("page", url);
+                }
+            });
+        }
+    });
+    if open.body_returned.is_none() {
+        st.browsed = false; // search again the next time it's opened
+    }
+}
+
+/// This computer's public profile.
+fn draw_profile(ui: &mut egui::Ui, st: &mut Ui) {
+    egui::CollapsingHeader::new("Your public profile").default_open(false).show(ui, |ui| {
+        ui.label(RichText::new("Let people who browse know who you are. It's the same on every project on this computer.").weak());
+        egui::Grid::new("profile").num_columns(2).spacing([8.0, 4.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.add(egui::TextEdit::singleline(&mut st.profile_name).hint_text("how people know you").desired_width(260.0).char_limit(farwire::public::MAX_NAME));
+            ui.end_row();
+            ui.label("About you");
+            ui.add(
+                egui::TextEdit::multiline(&mut st.profile_bio)
+                    .hint_text("what you play, what you're looking for")
+                    .desired_rows(3)
+                    .desired_width(260.0)
+                    .char_limit(farwire::public::MAX_BIO),
+            );
+            ui.end_row();
+        });
+        ui.checkbox(&mut st.profile_show, "Show me in the browser")
+            .on_hover_text("People browsing the public relay see your name, this text, and the public sessions you're in");
+        ui.horizontal(|ui| {
+            if ui.button("Save").clicked() {
+                if st.profile_show && st.profile_name.trim().is_empty() {
+                    st.profile_note = "Add a name first.".into();
+                } else {
+                    let saved = crate::public::save_profile(&st.profile_name, &st.profile_bio, st.profile_show);
+                    st.profile_note = if saved { String::new() } else { "Couldn't save the settings file.".into() };
+                }
+            }
+            if st.profile_show {
+                let id = crate::identity::load_or_create().actor();
+                if let Some(url) = crate::settings::public_relay().and_then(|r| crate::public::web_url(&r, &format!("/people/{}", farwire::room::room_hex(&id)))) {
+                    ui.hyperlink_to("Your page", url);
+                }
+            }
+        });
+        let status = crate::public::profile_status();
+        for note in [&st.profile_note, &status] {
+            if !note.is_empty() {
+                ui.label(RichText::new(note.as_str()).weak());
+            }
+        }
+    });
+}
+
+fn s_if(n: u32) -> &'static str {
+    if n == 1 {
+        ""
+    } else {
+        "s"
+    }
+}
+
+fn ago(now: u64, then: u64) -> String {
+    let d = now.saturating_sub(then);
+    match d {
+        0..=59 => "just now".into(),
+        60..=3599 => format!("{} min ago", d / 60),
+        3600..=86_399 => format!("{} h ago", d / 3600),
+        _ => format!("{} d ago", d / 86_400),
+    }
+}
+
 fn card(ui: &mut egui::Ui, title: &str, body: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::group(ui.style()).inner_margin(egui::Margin::same(8)).show(ui, |ui| {
         ui.set_width(ui.available_width());
