@@ -689,14 +689,15 @@ mod tests {
         ben.playing.store(true, Ordering::Relaxed);
         wait("Ben plays the take from his timeline", 5, || peak(&ben) > 0.1);
         first_plugin(&ben, |p| {
-            let xruns = |d: &Daw| d.xruns.load(Ordering::Relaxed);
-            assert_eq!(
-                p.shared.underruns.load(Ordering::Relaxed),
-                0,
-                "live dropouts at Ben (virtual drivers that missed deadlines: Ana {}, Ben {})",
-                xruns(&ana),
-                xruns(&ben)
-            );
+            // No dropouts while the virtual drivers keep time. A driver that misses a
+            // deadline (the machine stalled) skips ahead, as a real one glitches, and the
+            // stream it feeds drops out once; farwire mustn't add any of its own.
+            let (a, b) = (ana.xruns.load(Ordering::Relaxed), ben.xruns.load(Ordering::Relaxed));
+            let dropouts = p.shared.underruns.load(Ordering::Relaxed);
+            assert!(dropouts <= a + b, "{dropouts} live dropouts at Ben, more than the virtual drivers' missed deadlines (Ana {a}, Ben {b})");
+            if a + b > 0 {
+                eprintln!("the virtual drivers missed deadlines (Ana {a}, Ben {b}); {dropouts} live dropouts at Ben");
+            }
             assert_eq!(p.shared.snapshot.lock().takes[0].author, "Ana");
         });
         app.remove_daw(ana.id);
