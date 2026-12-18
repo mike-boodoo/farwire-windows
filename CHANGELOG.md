@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Relay web addresses work.** A relay can be given as its web address, the way Render shows it: `https://farwire-relay.onrender.com` now means `wss://farwire-relay.onrender.com` (and `http://` means `ws://`). Before, it was rejected with a confusing port error. Pasted into **Join**, a web address now says to put it under Connection settings instead.
 - **The installer installs the latest release.** Run from a source checkout, **Install farwire.cmd** now downloads the latest release from GitHub, checks its SHA-256 and installs it, so the plugin has a release version and updates itself. Before, it built the plugin locally as a `-dev` version, which is never offered updates. `-Build` still builds from source.
 - **An update prompt.** When a newer release is out, the plugin window shows a highlighted box under its name with the new version, the one you have, and the release notes. **Update now** installs it; **Later** shrinks the box to a one-line reminder until the next version comes out.
 - **Input lights in the plugin window.** Next to your name: **in** (audio from the DAW), **out** (audio back to the DAW) and **MIDI in**. Each light's tooltip says what's missing when it's off, including Ableton Live's routing: an effect on an audio track gets no MIDI unless a MIDI track sends it there with **MIDI To**, and a track plays its input only while armed or with Monitor set to In.

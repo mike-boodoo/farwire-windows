@@ -186,7 +186,11 @@ pub fn parse_join(input: &str) -> Result<JoinTarget, &'static str> {
         .iter()
         .filter_map(|(scheme, prefix)| lower.find(scheme).map(|i| (i, *scheme, *prefix)))
         .min_by_key(|(i, ..)| *i)
-        .ok_or("paste a farwire:// link or a 10-digit code")?;
+        .ok_or(if lower.contains("https://") || lower.contains("http://") {
+            "that's a relay's web address, not an invite: put it under Connection settings as the relay, then paste the invite link or code here"
+        } else {
+            "paste a farwire:// link or a 10-digit code"
+        })?;
     let link = s[start..]
         .split_whitespace()
         .next()

@@ -62,6 +62,13 @@ fn relay_addresses_read_and_write_back() {
     assert!(RelayAddr::parse("192.168.1.20:7448").unwrap().is_private());
     assert!(!RelayAddr::parse("192.168.1.20:7448").unwrap().is_loopback());
     assert!(!RelayAddr::parse("tls://relay.example.net").unwrap().is_private());
+    // A relay's web address, as Render shows it, is its WebSocket.
+    let web = RelayAddr::parse("https://farwire-relay.onrender.com/").unwrap();
+    assert_eq!((web.tls, web.ws, web.port, web.host.as_str()), (true, true, 443, "farwire-relay.onrender.com"));
+    assert_eq!(web.to_string(), "wss://farwire-relay.onrender.com");
+    assert_eq!(RelayAddr::parse("HTTP://localhost:8080").unwrap().to_string(), "ws://localhost:8080");
+    assert!(same_relay("https://farwire-relay.onrender.com", "wss://farwire-relay.onrender.com"));
+    assert!(parse_join("https://farwire-relay.onrender.com").unwrap_err().contains("Connection settings"));
     assert!(RelayAddr::parse("host:port").is_err());
     assert!(RelayAddr::parse(":7447").is_err());
     assert!(same_relay("tls://r.example", "TLS://R.example:443"));
