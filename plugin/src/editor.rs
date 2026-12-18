@@ -620,6 +620,11 @@ fn draw_receive(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui, snap: &cra
     if underruns > 0 {
         ui.label(RichText::new(format!("{underruns} live dropouts; raise the jitter buffer if this keeps climbing")).color(AMBER));
     }
+    let catchups = st.shared.live_catchups.load(Ordering::Relaxed);
+    if catchups > 0 {
+        ui.label(RichText::new(format!("Skipped late audio {catchups} times to stay live")).weak())
+            .on_hover_text("The connection fell behind, so farwire dropped the late audio and jumped to what's playing now, rather than playing it late into your recording.");
+    }
 }
 
 fn note_name(n: u8) -> String {

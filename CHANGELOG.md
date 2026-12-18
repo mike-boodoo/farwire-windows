@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Live audio stays live.** When a received live stream falls behind (a burst after a network stall, or the sender's clock running fast), farwire now drops the late audio and jumps to what's playing now once more than the jitter buffer and half again is waiting (before: three times the jitter buffer). The DAW records the track as it plays, so late audio was being recorded late. The Receive view counts how often it skipped.
 - **Relay web addresses work.** A relay can be given as its web address, the way Render shows it: `https://farwire-relay.onrender.com` now means `wss://farwire-relay.onrender.com` (and `http://` means `ws://`). Before, it was rejected with a confusing port error. Pasted into **Join**, a web address now says to put it under Connection settings instead.
 - **The installer installs the latest release.** Run from a source checkout, **Install farwire.cmd** now downloads the latest release from GitHub, checks its SHA-256 and installs it, so the plugin has a release version and updates itself. Before, it built the plugin locally as a `-dev` version, which is never offered updates. `-Build` still builds from source.
 - **An update prompt.** When a newer release is out, the plugin window shows a highlighted box under its name with the new version, the one you have, and the release notes. **Update now** installs it; **Later** shrinks the box to a one-line reminder until the next version comes out.

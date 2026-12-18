@@ -257,11 +257,15 @@ impl RtState {
             if self.priming && avail >= target {
                 self.priming = false;
             }
-            // If the buffer has grown well past the target (a burst after a stall), skip ahead,
-            // keeping this block plus the target so the next block doesn't run dry.
-            if avail > target * 3 + n {
+            // Fallen behind: more is waiting than the jitter buffer allows (a burst after a
+            // network stall, or the sender's clock running fast). The DAW records this track
+            // as it plays, so late audio is no use: drop it and play from the live edge,
+            // keeping the target plus this block so the next block doesn't run dry. The
+            // listener is never more than the jitter buffer and half again behind.
+            if avail > target + target / 2 + n {
                 if let Ok(chunk) = self.live.read_chunk(avail - target - n) {
                     chunk.commit_all();
+                    self.shared.live_catchups.fetch_add(1, Ordering::Relaxed);
                 }
             }
             if !self.priming {

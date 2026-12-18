@@ -288,6 +288,57 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
 }
 
 #[test]
+fn falling_behind_skips_to_the_live_edge() {
+    let shared = Shared::new();
+    let (to_net, _from_rt) = rtrb::RingBuffer::new(64);
+    let (mut live_tx, live_rx) = rtrb::RingBuffer::new(48_000);
+    let (_live_midi_tx, live_midi_rx) = rtrb::RingBuffer::new(16);
+    let mut rt = RtState::new(shared.clone(), to_net, live_rx, live_midi_rx, 48_000, BLOCK);
+    let mut mo = farwire_plugin::host::new_midi_out();
+    shared.live_active.store(true, Ordering::Release);
+    let gains = vec![1.0f32; BLOCK];
+    let target = 1000;
+    let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: target, input_thru: false, preview: false };
+    // Each sample says how far into the stream it is.
+    let mut next = 0u32;
+    let push = |tx: &mut rtrb::Producer<f32>, next: &mut u32, count: usize| {
+        for _ in 0..count {
+            tx.push(*next as f32).unwrap();
+            *next += 1;
+        }
+    };
+
+    // Steady: the target is buffered, then a block arrives for each block played.
+    push(&mut live_tx, &mut next, target);
+    let mut out = vec![0.0f32; BLOCK];
+    for _ in 0..8 {
+        push(&mut live_tx, &mut next, BLOCK);
+        rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
+    }
+    assert_eq!(shared.live_catchups.load(Ordering::Relaxed), 0, "normal jitter is kept");
+    assert_eq!(out[0], (7 * BLOCK) as f32, "nothing skipped while it keeps up");
+
+    // A stall, then everything at once: 500 ms of audio arrives in one go.
+    push(&mut live_tx, &mut next, 24_000);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
+    assert_eq!(shared.live_catchups.load(Ordering::Relaxed), 1);
+    let newest = next as usize;
+    assert_eq!(out[0], (newest - target - BLOCK) as f32, "plays from the live edge, not the late audio");
+    assert_eq!(rt_left(&out, newest), target, "only the jitter buffer is left waiting");
+    assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "catching up must not underrun");
+
+    // Within half the buffer over the target, it keeps the audio rather than skip.
+    push(&mut live_tx, &mut next, BLOCK + target / 2 - 1);
+    rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
+    assert_eq!(shared.live_catchups.load(Ordering::Relaxed), 1);
+}
+
+/// How many samples are still waiting after a block that ended at `out`'s last sample.
+fn rt_left(out: &[f32], newest: usize) -> usize {
+    newest - (*out.last().unwrap() as usize + 1)
+}
+
+#[test]
 fn jitter_buffer_waits_then_recovers_from_underrun() {
     let shared = Shared::new();
     let (to_net, _from_rt) = rtrb::RingBuffer::new(64);
