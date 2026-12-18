@@ -7,9 +7,7 @@ For macOS, see [farwire-macos](https://github.com/mike-boodoo/farwire-macos).
 1. Unzip the download somewhere with space, such as your Documents folder.
 2. Double-click **Install farwire.cmd**. If Windows says it "protected your PC", choose
    *More info* > *Run anyway* (the script isn't signed).
-3. The first run installs Microsoft's C++ Build Tools and Rust if they're missing. That's
-   a few GB, Windows asks for permission, and it can take 15 to 30 minutes. Then it builds
-   farwire and copies it to:
+3. It downloads the latest release from GitHub, checks it, and copies it to:
 
        C:\Program Files\Common Files\VST3\farwire.vst3
        C:\Program Files\Common Files\CLAP\farwire.clap
@@ -18,8 +16,15 @@ For macOS, see [farwire-macos](https://github.com/mike-boodoo/farwire-macos).
    (`%LOCALAPPDATA%\Programs\Common\VST3` and `\CLAP`).
 4. Open your DAW, rescan plug-ins, and add **farwire** as an effect on a track.
 
-Later runs only rebuild and reinstall, in a minute or two. **Uninstall farwire.cmd** removes
-it. The relay server and command-line tool end up in the `dist` folder.
+**Uninstall farwire.cmd** removes it. The relay server and command-line tool end up in the
+`dist` folder.
+
+### Building it yourself
+
+`"Install farwire.cmd" -Build` (from a Command Prompt in this folder) builds farwire on your PC
+instead. The first build installs Microsoft's C++ Build Tools and Rust if they're missing: a
+few GB, and 15 to 30 minutes. A build of your own is a development version (its version ends
+in `-dev`), and the plugin never offers it updates: install a release to get them.
 
 ## Updating
 
