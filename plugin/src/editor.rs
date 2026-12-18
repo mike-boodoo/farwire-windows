@@ -866,9 +866,19 @@ fn draw_update(ui: &mut egui::Ui, state: &crate::update::State) {
         State::Installed { version } => {
             ui.label(RichText::new(format!("v{version} is installed. Restart your DAW (or remove farwire and add it again) to use it.")).color(GREEN));
         }
+        // A check that couldn't reach the releases (no network, or a 404 from a private
+        // repository) shows this build's version, with the reason on hover.
+        State::Failed { why, release: None } => {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("farwire v{}", crate::update::VERSION)).color(Color32::GRAY)).on_hover_text(why);
+                if ui.small_button("Check again").clicked() {
+                    crate::update::check_now();
+                }
+            });
+        }
         State::Failed { why, release } => {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(why).color(if release.is_some() { RED } else { Color32::GRAY }));
+                ui.label(RichText::new(why).color(RED));
                 if release.is_some() {
                     if ui.button("Try again").clicked() {
                         crate::update::install();
@@ -876,8 +886,6 @@ fn draw_update(ui: &mut egui::Ui, state: &crate::update::State) {
                     if let Some(page) = crate::update::releases_page() {
                         ui.hyperlink_to("Download it yourself", page);
                     }
-                } else if ui.small_button("Check again").clicked() {
-                    crate::update::check_now();
                 }
             });
         }
