@@ -10,7 +10,7 @@ use farwire::midi::MidiEvent;
 use nih_plug::prelude::Enum;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU32};
 use std::sync::Arc;
 
 /// Samples per message from the audio thread to the network thread.
@@ -338,6 +338,12 @@ pub struct Shared {
     pub dropped: AtomicU64,
     /// Times the live stream ran dry and had to re-buffer.
     pub underruns: AtomicU64,
+    /// What the host gives this instance and what it gives back, for the window's input
+    /// lights: the loudest sample into and out of the plugin since the window last looked
+    /// (`f32` bits), and how many MIDI messages have come in.
+    pub audio_in_peak: AtomicU32,
+    pub audio_out_peak: AtomicU32,
+    pub midi_in_count: AtomicU64,
     pub snapshot: Mutex<Snapshot>,
     pub commands: Mutex<Vec<Cmd>>,
     /// The preloaded effect the feature server has swapped in.

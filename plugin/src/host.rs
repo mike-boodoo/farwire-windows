@@ -85,9 +85,19 @@ impl Running {
     /// `midi_in` is the block's incoming MIDI in time order; the plugin's MIDI output
     /// for the block is added to `midi_out` (make it with `new_midi_out`).
     pub fn process(&mut self, channels: &mut [&mut [f32]], info: &BlockInfo, gains: &[f32], midi_in: &[MidiMsg], midi_out: &mut MidiBuf) {
+        self.shared.audio_in_peak.fetch_max(peak(channels).to_bits(), Ordering::Relaxed);
+        if !midi_in.is_empty() {
+            self.shared.midi_in_count.fetch_add(midi_in.len() as u64, Ordering::Relaxed);
+        }
         self.rt.process(channels, info, gains, midi_in, midi_out);
         self.feature.process(channels, &self.shared.feature);
+        self.shared.audio_out_peak.fetch_max(peak(channels).to_bits(), Ordering::Relaxed);
     }
+}
+
+/// The loudest sample in a block, never negative (so its bits order like the values).
+fn peak(channels: &[&mut [f32]]) -> f32 {
+    channels.iter().flat_map(|c| c.iter()).fold(0.0f32, |m, s| if s.abs() > m { s.abs() } else { m })
 }
 
 /// A buffer big enough for one block of the plugin's MIDI output.

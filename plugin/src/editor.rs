@@ -27,6 +27,9 @@ struct Ui {
     /// (joining with a link sets the relay) without fighting what's being typed.
     seen_relay: String,
     seen_name: String,
+    /// When the input lights last saw audio in, audio out and MIDI in.
+    io_seen: [Option<Instant>; 3],
+    midi_in_count: u64,
     feature_server: String,
     feature_token: String,
     /// The public relay box, and what saving it said.
@@ -57,6 +60,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         shared,
         relay: String::new(),
         new_room: String::new(),
+        io_seen: [None; 3],
+        midi_in_count: 0,
         join_input: String::new(),
         name: String::new(),
         channel_name: String::new(),
@@ -131,6 +136,8 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.label(RichText::new(format!("You are {}", if snap.me.is_empty() { st.name.as_str() } else { snap.me.as_str() })).weak());
+            ui.add_space(8.0);
+            draw_io_lights(ui, st);
         });
     });
     draw_update(ui, &update);
@@ -913,6 +920,38 @@ fn draw_ticker(ui: &mut egui::Ui, messages: &[String]) {
     }
     ui.ctx().request_repaint_after(Duration::from_millis(16));
     ui.add_space(4.0);
+}
+
+/// Lights for what the DAW gives this instance: audio in, audio out, MIDI in. Each
+/// stays lit for a moment after the last signal, so short notes still show.
+fn draw_io_lights(ui: &mut egui::Ui, st: &mut Ui) {
+    use std::sync::atomic::Ordering;
+    const AUDIBLE: f32 = 1e-4; // -80 dBFS
+    const HOLD: std::time::Duration = std::time::Duration::from_millis(400);
+    let now = Instant::now();
+    let audio_in = f32::from_bits(st.shared.audio_in_peak.swap(0, Ordering::Relaxed));
+    let audio_out = f32::from_bits(st.shared.audio_out_peak.swap(0, Ordering::Relaxed));
+    let midi = st.shared.midi_in_count.load(Ordering::Relaxed);
+    let heard = [audio_in > AUDIBLE, audio_out > AUDIBLE, midi != st.midi_in_count];
+    st.midi_in_count = midi;
+    for (seen, now_heard) in st.io_seen.iter_mut().zip(heard) {
+        if now_heard {
+            *seen = Some(now);
+        }
+    }
+    let lit = |i: usize| st.io_seen[i].is_some_and(|t| now.duration_since(t) < HOLD);
+    // Laid out right to left: MIDI in, then audio out, then audio in.
+    let lights = [
+        (2, "MIDI in", "MIDI is coming in from the DAW.", "No MIDI from the DAW. In Ableton Live, an effect on an audio track gets none: send it from a MIDI track's \"MIDI To\" menu."),
+        (1, "out", "Audio is going out to the DAW.", "Nothing going out to the DAW. In Receive mode this track plays the shared channel instead of its own sound, unless \"Keep this track's own input too\" is on."),
+        (0, "in", "Audio is coming in from the DAW.", "No audio from the DAW. Is something playing on this track? In Ableton Live, a track plays its input only while armed or with Monitor set to In."),
+    ];
+    for (i, label, on, off) in lights {
+        let response = ui.label(RichText::new(label).small().weak());
+        status_dot(ui, if lit(i) { GREEN } else { Color32::DARK_GRAY });
+        response.on_hover_text(if lit(i) { on } else { off });
+    }
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
 }
 
 fn status_dot(ui: &mut egui::Ui, color: Color32) {
