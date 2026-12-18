@@ -338,6 +338,8 @@ pub struct Shared {
     pub dropped: AtomicU64,
     /// Times the live stream ran dry and had to re-buffer.
     pub underruns: AtomicU64,
+    /// Times the live stream had fallen behind and skipped late audio to catch up.
+    pub live_catchups: AtomicU64,
     /// What the host gives this instance and what it gives back, for the window's input
     /// lights: the loudest sample into and out of the plugin since the window last looked
     /// (`f32` bits), and how many MIDI messages have come in.
