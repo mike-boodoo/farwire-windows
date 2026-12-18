@@ -29,6 +29,8 @@ struct Ui {
     seen_name: String,
     /// When the input lights last saw audio in, audio out and MIDI in.
     io_seen: [Option<Instant>; 3],
+    /// The release whose update prompt was put off with Later; a newer one asks again.
+    update_later: Option<String>,
     midi_in_count: u64,
     feature_server: String,
     feature_token: String,
@@ -61,6 +63,7 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         relay: String::new(),
         new_room: String::new(),
         io_seen: [None; 3],
+        update_later: None,
         midi_in_count: 0,
         join_input: String::new(),
         name: String::new(),
@@ -140,7 +143,7 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             draw_io_lights(ui, st);
         });
     });
-    draw_update(ui, &update);
+    draw_update(ui, &update, &mut st.update_later);
     ui.add_space(4.0);
 
     let save_identity = |st: &Ui| {
@@ -850,19 +853,44 @@ const TICKER_SEPARATOR: &str = "     •     ";
 
 /// The feature server's messages, scrolling right to left like a news ticker.
 /// A newer release, or how installing it went.
-fn draw_update(ui: &mut egui::Ui, state: &crate::update::State) {
+fn draw_update(ui: &mut egui::Ui, state: &crate::update::State, later: &mut Option<String>) {
     use crate::update::State;
     match state {
-        State::Available(r) => {
+        State::Available(r) if later.as_deref() == Some(r.version.as_str()) => {
+            // Put off: a small reminder instead of the prompt.
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("farwire v{} is out.", r.version)).color(AMBER));
-                if !r.notes.is_empty() {
-                    ui.label(RichText::new(&r.notes).weak());
-                }
-                if ui.button(format!("Update to v{}", r.version)).on_hover_text("Downloads it and replaces the installed plug-in. Your DAW runs it the next time it loads farwire.").clicked() {
+                ui.label(RichText::new(format!("v{} is available.", r.version)).color(AMBER));
+                if ui.small_button("Update").clicked() {
                     crate::update::install();
                 }
             });
+        }
+        State::Available(r) => {
+            // The update prompt: hard to miss, one click to update.
+            egui::Frame::new()
+                .fill(Color32::from_rgb(70, 52, 20))
+                .stroke(egui::Stroke::new(1.0, AMBER))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::same(8))
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    ui.label(RichText::new("A new version of farwire is available").strong().color(AMBER));
+                    ui.label(format!("v{} is out. You have v{}.", r.version, crate::update::VERSION));
+                    if !r.notes.is_empty() {
+                        ui.label(RichText::new(&r.notes).weak());
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        let update = egui::Button::new(RichText::new(format!("Update now to v{}", r.version)).strong().color(Color32::BLACK)).fill(AMBER);
+                        if ui.add(update).on_hover_text("Downloads it and replaces the installed plug-in. Your DAW runs it the next time it loads farwire.").clicked() {
+                            crate::update::install();
+                        }
+                        if ui.button("Later").on_hover_text("Hide this until the next version comes out.").clicked() {
+                            *later = Some(r.version.clone());
+                        }
+                    });
+                });
+            ui.add_space(4.0);
         }
         State::Installing(r) => {
             ui.horizontal(|ui| {
