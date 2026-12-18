@@ -1,9 +1,13 @@
 <#
 .SYNOPSIS
-  Builds farwire on this PC and installs farwire.vst3 and farwire.clap so your DAW can load them.
+  Installs the latest farwire release (farwire.vst3 and farwire.clap) so your DAW can load them.
 
 .DESCRIPTION
-  The first run installs what is missing:
+  From a source checkout it downloads the latest release from GitHub, checks its SHA-256,
+  and installs it. A release has a version number and updates itself from the plugin window.
+
+  With -Build, it builds farwire on this PC instead. A local build is a development version
+  (vX.Y.Z-dev): it is never offered updates. The first build installs what is missing:
     - Microsoft C++ Build Tools (through winget; several GB, asks for permission)
     - Rust (through rustup, into your user folder)
   Then it builds the plugin and copies it to the standard plug-in folders:
@@ -16,6 +20,9 @@
   From a downloaded build (farwire.vst3 and farwire.clap next to this script), it skips the
   tools and the build and installs those.
 
+.PARAMETER Build
+  Build the plugin from this source checkout instead of installing the latest release.
+
 .PARAMETER UserOnly
   Install into your user plug-in folders without asking for administrator permission.
 
@@ -24,10 +31,11 @@
 
 .EXAMPLE
   .\install-windows.ps1
+  .\install-windows.ps1 -Build
   .\install-windows.ps1 -UserOnly
   .\install-windows.ps1 -Uninstall
 #>
-param([switch]$UserOnly, [switch]$Uninstall)
+param([switch]$UserOnly, [switch]$Uninstall, [switch]$Build)
 
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
@@ -38,6 +46,9 @@ $SystemClap = Join-Path $CommonFiles 'CLAP'
 $UserVst3 = Join-Path $env:LOCALAPPDATA 'Programs\Common\VST3'
 $UserClap = Join-Path $env:LOCALAPPDATA 'Programs\Common\CLAP'
 $Built = Join-Path $Root 'target\bundled'
+# The release the plugin itself updates from.
+$LatestUrl = 'https://github.com/mike-boodoo/farwire-windows/releases/latest/download/latest.txt'
+$Platform = 'windows-x86_64'
 
 function Step([string]$Message) { Write-Host ''; Write-Host "==> $Message" -ForegroundColor Cyan }
 function Done([string]$Message) { Write-Host "    $Message" -ForegroundColor Green }
@@ -100,6 +111,41 @@ if ((Test-Path (Join-Path $Root 'farwire.vst3')) -and (Test-Path (Join-Path $Roo
     # A downloaded zip marks every file as coming from the internet; some DAWs refuse to load those.
     Get-ChildItem -Recurse -File -Path $Root | Unblock-File
     Done $Built
+} elseif (-not $Build) {
+    # ---------------------------------------------------------------- latest release
+    Step 'Downloading the latest farwire release'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+    $ProgressPreference = 'SilentlyContinue'
+    try {
+        $latest = (Invoke-WebRequest -Uri $LatestUrl -UseBasicParsing).Content
+        if ($latest -is [byte[]]) { $latest = [Text.Encoding]::UTF8.GetString($latest) }
+    } catch {
+        throw "Couldn't reach $LatestUrl ($($_.Exception.Message)). Check your internet connection, or build from source with: `"Install farwire.cmd`" -Build"
+    }
+    $lines = $latest -split "`r?`n"
+    $version = ($lines | Where-Object { $_ -match '^version ' } | Select-Object -First 1) -replace '^version\s+', ''
+    $asset = $lines | Where-Object { $_ -match "^$Platform " } | Select-Object -First 1
+    if (-not $version -or -not $asset) { throw "The latest release has no $Platform build. Build from source with: `"Install farwire.cmd`" -Build" }
+    $null, $sha, $zipUrl = $asset -split '\s+', 3
+    Done "v$version"
+    $work = Join-Path $env:TEMP "farwire-install-$version-$PID"
+    if (Test-Path $work) { Remove-Item -Recurse -Force $work }
+    New-Item -ItemType Directory -Force -Path $work | Out-Null
+    $zip = Join-Path $work 'farwire.zip'
+    Invoke-WebRequest -Uri $zipUrl.Trim() -OutFile $zip -UseBasicParsing
+    $got = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+    if ($got -ne $sha.ToLowerInvariant()) { throw "The download doesn't match its checksum (got $got, expected $sha). Try again." }
+    Done 'checksum matches'
+    $Built = Join-Path $work 'release'
+    Expand-Archive -Path $zip -DestinationPath $Built -Force
+    Get-ChildItem -Recurse -File -Path $Built | Unblock-File
+    if (-not (Test-Path (Join-Path $Built 'farwire.vst3')) -or -not (Test-Path (Join-Path $Built 'farwire.clap'))) {
+        throw "The v$version download doesn't contain farwire.vst3 and farwire.clap."
+    }
+    $Dist = Join-Path $Root 'dist'
+    New-Item -ItemType Directory -Force -Path $Dist | Out-Null
+    Get-ChildItem -Path $Built -Filter 'farwire-*.exe' | Copy-Item -Force -Destination $Dist
+    Done "unpacked: $Built"
 } else {
     if (-not (Test-Path (Join-Path $Root 'Cargo.toml'))) {
         throw "No farwire.vst3 here and no source to build it from."
@@ -189,7 +235,9 @@ if (-not $installedTo) {
 $installedTo | ForEach-Object { Done "installed $_" }
 
 Write-Host ''
-Write-Host 'farwire is installed.' -ForegroundColor Green
+if ($version) { Write-Host "farwire v$version is installed." -ForegroundColor Green }
+else { Write-Host 'farwire is installed.' -ForegroundColor Green }
+if ($Build) { Write-Host '  This is a development build (its version ends in -dev): it is never offered updates.' -ForegroundColor Yellow }
 Write-Host '  1. Open your DAW and rescan plug-ins (or restart it).'
 Write-Host '  2. Add "farwire" as an effect on a track (VST3, or CLAP where your DAW supports it).'
 Write-Host '  3. Open its window: start a session, or paste an invite link or code to join one.'
