@@ -51,17 +51,21 @@ pub struct RelayAddr {
 impl RelayAddr {
     /// Reads `host:port`, `host` (plain, port 7447), `tls://host[:port]` (port 443),
     /// `wss://host[:port]` (port 443), `ws://host[:port]` (port 80), `[::1]:7447`, and the
-    /// same after `farwire://`, `farwires://` (TLS) or `farwire+wss://`.
+    /// same after `farwire://`, `farwires://` (TLS) or `farwire+wss://`. A relay's web
+    /// address (`https://host`, as a web host like Render shows it) is its WebSocket:
+    /// `https://` reads as `wss://`, `http://` as `ws://`.
     pub fn parse(s: &str) -> Result<Self, String> {
         let s = s.trim();
         let lower = s.to_ascii_lowercase();
-        const SCHEMES: [(&str, bool, bool); 8] = [
+        const SCHEMES: [(&str, bool, bool); 10] = [
             ("tls://", true, false),
             ("farwires://", true, false),
             ("wss://", true, true),
             ("farwire+wss://", true, true),
             ("ws://", false, true),
             ("farwire+ws://", false, true),
+            ("https://", true, true),
+            ("http://", false, true),
             ("tcp://", false, false),
             ("farwire://", false, false),
         ];
