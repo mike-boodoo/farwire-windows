@@ -295,6 +295,7 @@ pub fn accept(
         let target = parts.next().unwrap_or("/");
         let (path, query) = target.split_once('?').unwrap_or((target, ""));
         let len = header(&req, "Content-Length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let head = method == "HEAD";
         let res = if len > MAX_WEB_BODY {
             WebResponse::new("413 Payload Too Large", "text/plain; charset=utf-8", "too long\n")
         } else {
@@ -309,7 +310,9 @@ pub fn accept(
             res.content_type,
             res.body.len()
         )?;
-        writer.write_all(&res.body)?;
+        if !head {
+            writer.write_all(&res.body)?; // a HEAD answer has the headers only
+        }
         writer.flush()?;
         return Ok(Incoming::Answered);
     };

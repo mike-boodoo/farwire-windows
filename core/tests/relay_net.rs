@@ -406,3 +406,14 @@ fn the_relay_site_lists_open_sessions() {
     drop(member);
     wait_until("the listing hides", || http(port, "GET", "/sessions", "").1 == "[]");
 }
+
+#[test]
+fn a_head_request_gets_headers_only() {
+    use std::io::{Read, Write};
+    let (_, port) = ws_relay();
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    s.write_all(b"HEAD /healthz HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    assert!(out.starts_with("HTTP/1.1 200") && out.contains("Content-Length: 3\r\n") && out.ends_with("\r\n\r\n"), "{out}");
+}

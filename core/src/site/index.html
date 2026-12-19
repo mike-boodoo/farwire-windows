@@ -105,7 +105,7 @@
 const $ = (id) => document.getElementById(id);
 const scheme = location.protocol === "https:" ? "farwire+wss://" : "farwire+ws://";
 const joinLink = (code) => `${scheme}${location.host}/c/${code}`;
-const mine = () => JSON.parse(localStorage.getItem("farwire-listings") || "{}");
+const mine = () => { try { return JSON.parse(localStorage.getItem("farwire-listings") || "{}") || {}; } catch { return {}; } };
 const saveMine = (m) => localStorage.setItem("farwire-listings", JSON.stringify(m));
 
 function el(tag, attrs = {}, ...kids) {
@@ -142,9 +142,12 @@ async function copy(text, what) {
 async function takeDown(code) {
   const token = mine()[code];
   const body = new URLSearchParams({ code, token });
-  const r = await fetch("/sessions/remove", { method: "POST", body });
-  const m = mine(); delete m[code]; saveMine(m);
-  toast(r.ok ? "Taken down" : "It was already gone");
+  let r;
+  try { r = await fetch("/sessions/remove", { method: "POST", body }); }
+  catch { toast("Couldn't reach the relay. Try again."); return; }
+  // Keep the token unless the listing is gone, so a failed try can be repeated.
+  if (r.ok || r.status === 404) { const m = mine(); delete m[code]; saveMine(m); }
+  toast(r.ok ? "Taken down" : r.status === 404 ? "It was already gone" : "Couldn't take it down. Try again.");
   refresh();
 }
 
