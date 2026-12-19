@@ -80,6 +80,9 @@ pub struct Engine {
     last_profile_try: Instant,
     code_registered: bool,
     next_code_try: Instant,
+    /// What this connection has listed publicly: (code, title, tags, host name, people).
+    listed: Option<(String, String, Vec<String>, String, u32)>,
+    last_listing: Instant,
 
     rec_take: Option<OpId>,
     /// The audio thread is recording but the take couldn't start yet (still joining the
@@ -136,6 +139,8 @@ impl Engine {
             last_profile_try: now - Duration::from_secs(10),
             code_registered: false,
             next_code_try: now,
+            listed: None,
+            last_listing: now - Duration::from_secs(10),
             rec_take: None,
             rec_waiting: None,
             rec_params: None,
@@ -258,6 +263,8 @@ impl Engine {
                 if ok {
                     self.status = format!("connected to {relay}");
                     self.client = Some(client);
+                    // A listing lasts as long as the connection it was sent on.
+                    self.listed = None;
                 } else {
                     self.status = format!("connection to {relay} dropped; retrying");
                     self.next_attempt = Instant::now() + Duration::from_secs(2);
@@ -339,6 +346,50 @@ impl Engine {
                 Err(_) => self.next_code_try = Instant::now() + Duration::from_secs(5),
             }
         }
+        self.keep_listing();
+    }
+
+    /// Host of a public session: keeps it in the relay's public list, current with its
+    /// title, tags and head count. A private session (or not the host) is taken down.
+    fn keep_listing(&mut self) {
+        let (public, title, tags, name, code, room_name) = {
+            let c = self.config.read();
+            (c.public, c.public_title.trim().to_string(), c.public_tags.clone(), c.display_name.trim().to_string(), c.code.clone(), c.room_name.clone())
+        };
+        let genesis = self.peer.session.genesis.clone();
+        let want = match genesis {
+            Some(genesis) if public && self.peer.is_host() && self.code_registered && !code.is_empty() => {
+                let s = &self.peer.session;
+                let people = s.room.as_ref().map_or(1, |r| r.members.keys().filter(|a| !s.is_removed(a)).count() as u32);
+                let room_name = s.room.as_ref().map_or(room_name, |r| r.name.clone());
+                let title = if title.is_empty() { room_name } else { title };
+                let title = if title.trim().is_empty() { "farwire session".to_string() } else { title };
+                let host = if name.is_empty() { s.name_of(&self.peer.actor()) } else { name };
+                Some((genesis, (code, title, room::parse_tags(&tags), host, people)))
+            }
+            _ => None,
+        };
+        let Some(client) = self.client.as_mut() else { return };
+        match want {
+            Some((genesis, key)) => {
+                // Not more than once a second while the title or tags are being typed.
+                if self.listed.as_ref() == Some(&key) || self.last_listing.elapsed() < Duration::from_secs(1) {
+                    return;
+                }
+                let (code, title, tags, host, people) = &key;
+                let listing = room::sign_listing(&Identity::from_secret(&self.secret), &genesis, code, title, tags, host, *people);
+                if client.send(&farwire::peer::Frame::Listing(listing)).is_ok() {
+                    self.listed = Some(key);
+                    self.last_listing = Instant::now();
+                }
+            }
+            None if self.listed.is_some() => {
+                if client.send(&farwire::peer::Frame::Unlist).is_ok() {
+                    self.listed = None;
+                }
+            }
+            None => {}
+        }
     }
 
     fn create_room(&mut self, name: &str) {
@@ -354,6 +405,9 @@ impl Engine {
             c.room_name = name;
             c.secret = room::b32(&invite.secret);
             c.code = room::new_code();
+            // Every session starts private.
+            c.public = false;
+            c.public_title.clear();
             c.clear_channels();
         }
         self.reset_replica();
@@ -374,6 +428,9 @@ impl Engine {
                 c.room_name.clear();
                 c.secret = room::b32(&invite.secret);
                 c.code.clear();
+                // Every session starts private.
+                c.public = false;
+                c.public_title.clear();
                 c.clear_channels();
             }
             Ok(JoinTarget::Code { relay, code }) => {
@@ -390,6 +447,9 @@ impl Engine {
                         c.room_name.clear();
                         c.secret.clear();
                         c.code = code;
+                        // Every session starts private.
+                        c.public = false;
+                        c.public_title.clear();
                         c.clear_channels();
                     }
                     Ok(None) => self.status = format!("no session with code {code} on {relay}"),
@@ -412,6 +472,9 @@ impl Engine {
         c.room_name.clear();
         c.secret.clear();
         c.code.clear();
+        // Every session starts private.
+        c.public = false;
+        c.public_title.clear();
         c.clear_channels();
     }
 
@@ -954,6 +1017,13 @@ impl Engine {
                 members,
                 removed,
                 knocks: self.peer.knocks.iter().map(|(a, n)| (*a, n.clone())).collect(),
+                public: c.public,
+                listing: match (c.public, &self.listed) {
+                    (false, _) => String::new(),
+                    (true, Some(_)) => "listed: anyone can find this session and ask to join".into(),
+                    (true, None) if self.client.is_none() => "listed again once connected".into(),
+                    (true, None) => "listing once the session's code is claimed on the relay".into(),
+                },
             }
         });
         let mut snap = Snapshot {

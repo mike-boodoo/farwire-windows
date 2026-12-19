@@ -34,6 +34,15 @@ pub enum Frame {
     Midi { take: OpId, first: u64, events: Vec<MidiEvent> },
     /// The complete event list of a finished MIDI take, identified by its hash.
     MidiBlob { hash: [u8; 32], events: Vec<MidiEvent> },
+    /// Host, on its room connection: show this session in the relay's public list for as
+    /// long as this connection lasts. Sent again whenever it changes. Not relayed.
+    Listing(room::Listing),
+    /// Take this connection's listing out of the public list.
+    Unlist,
+    /// Directory: the public sessions whose title, tags or host match `query` (empty: all).
+    /// Answered with `Sessions`.
+    Browse { query: String },
+    Sessions { sessions: Vec<room::PublicSession> },
 }
 
 pub struct TakeAudio {

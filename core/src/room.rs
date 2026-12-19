@@ -255,3 +255,138 @@ pub fn unb32(s: &str) -> Option<Secret> {
     let v = data_encoding::BASE32_NOPAD.decode(s.trim().to_ascii_uppercase().as_bytes()).ok()?;
     v.try_into().ok()
 }
+
+// ---- public sessions ----------------------------------------------------------
+
+/// Longest title, tag and host name a public listing may have, and most tags.
+pub const MAX_TITLE: usize = 80;
+pub const MAX_TAG: usize = 24;
+pub const MAX_TAGS: usize = 8;
+pub const MAX_HOST_NAME: usize = 40;
+
+/// A host's request to show their session in the relay's public list. It lasts as long
+/// as the connection it was sent on (and the host can take it down sooner). Signed by
+/// the host: the genesis proves who the host of the room is, so nobody else, not even
+/// someone in the room, can make it public.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Listing {
+    pub code: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub host_name: String,
+    /// People in the session now, as the host sees it.
+    pub people: u32,
+    pub genesis: SignedOp,
+    pub sig: Vec<u8>,
+}
+
+/// A public session as anyone browsing sees it. No room id, no secret: joining means
+/// knocking with the code, and the host lets you in or not.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PublicSession {
+    pub code: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub host_name: String,
+    /// The host's short id, as the plugin shows it next to their name.
+    pub host: String,
+    pub people: u32,
+    /// How long it has been listed, in seconds.
+    pub listed_secs: u64,
+}
+
+fn clip(s: &str, max: usize) -> String {
+    s.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(max).collect()
+}
+
+/// Tags from what someone typed: split on commas, trimmed, shortened, no repeats.
+pub fn parse_tags(s: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for t in s.split(',').map(|t| clip(t, MAX_TAG)).filter(|t| !t.is_empty()) {
+        if out.len() < MAX_TAGS && !out.iter().any(|o| o.eq_ignore_ascii_case(&t)) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+fn listing_message(room: &RoomId, code: &str, title: &str, tags: &[String], host_name: &str, people: u32) -> Vec<u8> {
+    let body = bincode::serialize(&(room, code, title, tags, host_name, people)).expect("serializes");
+    [b"farwire-listing-v1".as_slice(), &body].concat()
+}
+
+/// The host's listing for their room, signed with their identity. Title, tags and
+/// name are tidied to the limits the relay enforces.
+pub fn sign_listing(host: &Identity, genesis: &SignedOp, code: &str, title: &str, tags: &[String], host_name: &str, people: u32) -> Listing {
+    let room = room_id_of(genesis);
+    let (title, host_name) = (clip(title, MAX_TITLE), clip(host_name, MAX_HOST_NAME));
+    let tags = parse_tags(&tags.join(","));
+    let sig = host.sign_bytes(&listing_message(&room, code, &title, &tags, &host_name, people)).to_vec();
+    Listing { code: code.to_string(), title, tags, host_name, people, genesis: genesis.clone(), sig }
+}
+
+/// Checks a listing for `room`: within the limits, the genesis is that room's, and the
+/// room's host signed it. Returns the host.
+pub fn verify_listing(room: &RoomId, l: &Listing) -> Result<Actor, &'static str> {
+    if normalize_code(&l.code).as_deref() != Some(l.code.as_str()) {
+        return Err("bad code");
+    }
+    if l.title.trim().is_empty() || l.title.chars().count() > MAX_TITLE || l.host_name.chars().count() > MAX_HOST_NAME {
+        return Err("title or name too long");
+    }
+    if l.tags.len() > MAX_TAGS || l.tags.iter().any(|t| t.is_empty() || t.chars().count() > MAX_TAG) {
+        return Err("too many tags, or a tag too long");
+    }
+    if room_id_of(&l.genesis) != *room {
+        return Err("not this room's genesis");
+    }
+    let op = l.genesis.verify()?;
+    if !matches!(op.body, crate::crdt::Body::CreateRoom { .. }) {
+        return Err("not a genesis");
+    }
+    let host = op.id.actor;
+    let (Ok(key), Ok(sig)) = (VerifyingKey::from_bytes(&host), Signature::from_slice(&l.sig)) else {
+        return Err("bad signature");
+    };
+    key.verify(&listing_message(room, &l.code, &l.title, &l.tags, &l.host_name, l.people), &sig).map_err(|_| "not signed by the host")?;
+    Ok(host)
+}
+
+impl PublicSession {
+    /// Every word of `query` appears in the title, a tag or the host's name (any case).
+    pub fn matches(&self, query: &str) -> bool {
+        let hay = format!("{} {} {}", self.title, self.tags.join(" "), self.host_name).to_lowercase();
+        query.to_lowercase().split_whitespace().all(|w| hay.contains(w))
+    }
+
+    /// As JSON, for the relay's `GET /sessions`.
+    pub fn to_json(&self) -> String {
+        let tags: Vec<String> = self.tags.iter().map(|t| json_str(t)).collect();
+        format!(
+            "{{\"code\":{},\"title\":{},\"tags\":[{}],\"host_name\":{},\"host\":{},\"people\":{},\"listed_secs\":{}}}",
+            json_str(&self.code),
+            json_str(&self.title),
+            tags.join(","),
+            json_str(&self.host_name),
+            json_str(&self.host),
+            self.people,
+            self.listed_secs
+        )
+    }
+}
+
+fn json_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '<' => out.push_str("\\u003c"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
