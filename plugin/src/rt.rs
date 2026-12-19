@@ -63,6 +63,9 @@ pub struct RtState {
     anchored_at: Option<u64>,
     last_live_at: Option<u64>,
     was_live_midi: bool,
+    /// The latest time in this block that a note went out at: releases go no earlier,
+    /// so a note played in the same block as a stop can't outlast its note off.
+    emitted_at: u32,
     /// Where the transport should be at the next block, to notice stops, jumps and loops.
     expect_pos: Option<i64>,
     /// Receive MIDI: plays the notes into the track's audio when `BlockInfo::preview` is on,
@@ -105,6 +108,7 @@ impl RtState {
             anchored_at: None,
             last_live_at: None,
             was_live_midi: false,
+            emitted_at: 0,
             expect_pos: None,
             synth: Synth::default(),
             synth_l: vec![0.0; max_block.max(1)],
@@ -312,6 +316,7 @@ impl RtState {
     /// Receive MIDI: plays someone's MIDI channel out of the plugin, live while they
     /// play and from finished takes in time with the transport otherwise.
     fn play_midi(&mut self, info: &BlockInfo, n: usize, out: &mut MidiBuf) {
+        self.emitted_at = 0;
         if info.mode != Mode::ReceiveMidi {
             // Switched away: nothing of someone else's may keep sounding.
             while self.live_midi.pop().is_ok() {}
@@ -401,15 +406,18 @@ impl RtState {
     fn emit(&mut self, out: &mut MidiBuf, time: u32, data: [u8; 3]) {
         if out.push(time, data) {
             self.held.track(&data);
+            self.emitted_at = self.emitted_at.max(time);
         } else {
             self.shared.midi_dropped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Note offs, at the start of the block, for everything still sounding.
+    /// Note offs for everything still sounding: at the start of the block, or after
+    /// the last note this block has already sent.
     fn release(&mut self, out: &mut MidiBuf) {
         if self.held.any() {
-            self.held.release(|data| out.push(0, data));
+            let at = self.emitted_at;
+            self.held.release(|data| out.push(at, data));
         }
     }
 

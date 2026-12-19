@@ -837,6 +837,79 @@ mod tests {
         app.route("POST", &["daws", &d.id.to_string(), "plugins", &plugin.to_string()], &json!({ "record": on })).unwrap();
     }
 
+    /// How long the host keeps both streams going once each side hears the other, so
+    /// both measure the same stretch of live audio.
+    const STATS_SECS: u64 = 20;
+
+    /// How cleanly one computer receives a live stream through the relay, measured
+    /// over a stretch of the test: the receiving plugin's gaps and skips, the virtual
+    /// audio driver's missed deadlines (a stalled machine, not the network), and how
+    /// long the relay takes to answer, asked every 2 seconds meanwhile.
+    struct LiveStats {
+        started: Instant,
+        base: [u64; 3],
+        pings: Arc<parking_lot::Mutex<Vec<f64>>>,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl LiveStats {
+        fn counters(d: &Daw, plugin: u32) -> [u64; 3] {
+            let (gaps, skips) = plugin_of(d, plugin, |p| (p.shared.underruns.load(Ordering::Relaxed), p.shared.live_catchups.load(Ordering::Relaxed)));
+            [gaps, skips, d.xruns.load(Ordering::Relaxed)]
+        }
+
+        fn start(relay: &str, d: &Daw, plugin: u32) -> Self {
+            let pings = Arc::new(parking_lot::Mutex::new(Vec::new()));
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let (relay, out, done) = (relay.to_string(), pings.clone(), stop.clone());
+            std::thread::spawn(move || {
+                while !done.load(Ordering::Relaxed) {
+                    if let Ok(t) = farwire::net::Client::ping(&relay) {
+                        out.lock().push(t.as_secs_f64() * 1000.0);
+                    }
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+            Self { started: Instant::now(), base: Self::counters(d, plugin), pings, stop }
+        }
+
+        /// Logs what was measured, and adds it to the CI run's summary page.
+        fn report(self, who: &str, d: &Daw, plugin: u32) {
+            self.stop.store(true, Ordering::Relaxed);
+            let secs = self.started.elapsed().as_secs_f64();
+            let now = Self::counters(d, plugin);
+            let [gaps, skips, xruns] = [0, 1, 2].map(|i| now[i] - self.base[i]);
+            let jitter_ms = plugin_of(d, plugin, |p| p.params.jitter_ms.load(Ordering::Relaxed));
+            let mut pings = self.pings.lock().clone();
+            pings.sort_by(|a, b| a.total_cmp(b));
+            let relay_ms = match (pings.first(), pings.get(pings.len() / 2), pings.last()) {
+                (Some(lo), Some(mid), Some(hi)) => format!("{lo:.0} / {mid:.0} / {hi:.0} ms ({} asks)", pings.len()),
+                _ => "no answer".to_string(),
+            };
+            let per_min = |n: u64| n as f64 * 60.0 / secs.max(1.0);
+            log(&format!(
+                "live stats ({who}): {secs:.0} s received, {gaps} gaps ({:.1}/min), {skips} skips ({:.1}/min), {xruns} missed driver deadlines, jitter buffer {jitter_ms} ms, relay answers {relay_ms}",
+                per_min(gaps),
+                per_min(skips)
+            ));
+            if let Ok(path) = std::env::var("GITHUB_STEP_SUMMARY") {
+                use std::io::Write;
+                if let Ok(mut f) = std::fs::OpenOptions::new().append(true).create(true).open(path) {
+                    let _ = writeln!(
+                        f,
+                        "### Live audio through the relay: {who}\n\n\
+                         | Received | Gaps (ran dry) | Skips (caught up) | Missed driver deadlines | Jitter buffer | Relay answers (min / median / max) |\n\
+                         |---|---|---|---|---|---|\n\
+                         | {secs:.0} s | {gaps} ({:.1}/min) | {skips} ({:.1}/min) | {xruns} | {jitter_ms} ms | {relay_ms} |\n\n\
+                         Gaps and skips come from the network (or the relay); missed driver deadlines are this machine stalling.\n",
+                        per_min(gaps),
+                        per_min(skips)
+                    );
+                }
+            }
+        }
+    }
+
     /// The relay on a free web host sleeps when nobody uses it; the first request wakes it.
     fn wake(relay: &str) {
         log(&format!("waking {relay}"));
@@ -955,19 +1028,26 @@ mod tests {
             }
             channel_named("heard live")
         });
-        log("the guest heard it live; finishing the takes");
+        log("the guest heard it live");
         wait("the host hears the guest's audio", 30, || {
             app.follow_channels();
             play_keys(false);
             heard_guest |= track_of(&ana, back, |t| t.peak[0]) > 0.05;
             heard_guest
         });
-        // A few more seconds, so the takes hold several notes.
-        let more = Instant::now() + Duration::from_secs(3);
+        // Keep both streams going a while, measuring how cleanly the guest's arrives;
+        // the guest measures the guitar meanwhile. The takes hold many notes too.
+        log(&format!("both hear each other; measuring live audio for {STATS_SECS} s"));
+        let back_p = track_of(&ana, back, |t| t.plugins[0].id);
+        let stats = LiveStats::start(relay, &ana, back_p);
+        let more = Instant::now() + Duration::from_secs(STATS_SECS);
         while Instant::now() < more {
+            app.follow_channels();
             play_keys(false);
             std::thread::sleep(Duration::from_millis(20));
         }
+        stats.report("host (receiving the guest's audio)", &ana, back_p);
+        log("finishing the takes");
         play_keys(true);
         arm(&app, &ana, guitar_p, false);
         arm(&app, &ana, keys_p, false);
@@ -1022,6 +1102,13 @@ mod tests {
             tone && key
         });
         plugin_of(&ben, reply_p, |p| p.shared.send(Cmd::RenameOwn("Ben: heard live".into())));
+        // Measure the guitar stream until the host ends the take.
+        let stats = LiveStats::start(relay, &ben, remote_p);
+        wait("the host's guitar take ends", 300, || {
+            app.follow_channels();
+            !plugin_of(&ben, remote_p, |p| p.shared.live_active.load(Ordering::Relaxed))
+        });
+        stats.report("guest (receiving the host's guitar)", &ben, remote_p);
 
         let finished = |p: &Plugin, midi: bool| {
             let s = p.shared.snapshot.lock();

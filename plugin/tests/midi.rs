@@ -311,3 +311,22 @@ fn live_midi_keeps_its_spacing_and_reanchors_after_a_pause() {
     assert_eq!(heard, vec![(arrival + 300, [0x90, 62, 100])]);
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn a_note_played_in_the_block_the_transport_stops_is_still_released() {
+    // The last note of a live take arrives just after the take ends (the jitter buffer
+    // still held it), in the same block the transport stops: its note off must follow it.
+    let (_shared, mut rt, mut tx) = bare_rt(48_000);
+    let gains = vec![1.0f32; BLOCK];
+    let mut out = new_midi_out();
+    let mut buf = vec![0.0f32; BLOCK];
+    let info = BlockInfo { mode: Mode::ReceiveMidi, record: false, playing: true, pos: Some(0), jitter_samples: 72, input_thru: false, preview: false };
+    rt.process(&mut [&mut buf[..]], &info, &gains, &[], &mut out);
+    assert!(out.is_empty());
+
+    out.clear();
+    tx.push(LiveMidi::Event { at: 0, data: [0x90, 69, 110] }).unwrap();
+    let stopped = BlockInfo { playing: false, pos: Some(BLOCK as i64), ..info };
+    rt.process(&mut [&mut buf[..]], &stopped, &gains, &[], &mut out);
+    assert_eq!(out.as_slice(), &[msg(72, [0x90, 69, 110]), msg(72, [0x80, 69, 0])]);
+}
