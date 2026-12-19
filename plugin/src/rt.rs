@@ -50,7 +50,8 @@ pub struct RtState {
     free_pos: i64,
     chunk: [f32; CHUNK],
     chunk_len: usize,
-    priming: bool,
+    /// Plays the live stream: pinned delay, fades instead of clicks (see `liveplay`).
+    player: crate::liveplay::LivePlayer,
     was_live: bool,
     scratch: Vec<f32>,
 
@@ -96,7 +97,7 @@ impl RtState {
             free_pos: 0,
             chunk: [0.0; CHUNK],
             chunk_len: 0,
-            priming: true,
+            player: crate::liveplay::LivePlayer::new(rate, max_block),
             was_live: false,
             scratch: vec![0.0; max_block.max(1)],
             held: HeldNotes::new(),
@@ -247,39 +248,17 @@ impl RtState {
             if let Ok(chunk) = self.live.read_chunk(left) {
                 chunk.commit_all();
             }
-            self.priming = true;
+            self.player.reset();
         }
         self.was_live = live;
 
         if live {
-            let target = info.jitter_samples.max(1);
-            let avail = self.live.slots();
-            if self.priming && avail >= target {
-                self.priming = false;
+            let events = self.player.fill(&mut self.live, scratch, info.jitter_samples);
+            if events.ran_dry {
+                self.shared.underruns.fetch_add(1, Ordering::Relaxed);
             }
-            // Fallen behind: more is waiting than the jitter buffer allows (a burst after a
-            // network stall, or the sender's clock running fast). The DAW records this track
-            // as it plays, so late audio is no use: drop it and play from the live edge,
-            // keeping the target plus this block so the next block doesn't run dry. The
-            // listener is never more than the jitter buffer and half again behind.
-            if avail > target + target / 2 + n {
-                if let Ok(chunk) = self.live.read_chunk(avail - target - n) {
-                    chunk.commit_all();
-                    self.shared.live_catchups.fetch_add(1, Ordering::Relaxed);
-                }
-            }
-            if !self.priming {
-                let take = n.min(self.live.slots());
-                if let Ok(chunk) = self.live.read_chunk(take) {
-                    let (a, b) = chunk.as_slices();
-                    scratch[..a.len()].copy_from_slice(a);
-                    scratch[a.len()..a.len() + b.len()].copy_from_slice(b);
-                    chunk.commit_all();
-                }
-                if take < n {
-                    self.shared.underruns.fetch_add(1, Ordering::Relaxed);
-                    self.priming = true;
-                }
+            if events.skipped {
+                self.shared.live_catchups.fetch_add(1, Ordering::Relaxed);
             }
         } else if let (true, Some(pos)) = (info.playing, pos) {
             let timeline = self.shared.timeline.load();

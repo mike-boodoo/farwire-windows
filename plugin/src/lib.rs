@@ -17,6 +17,7 @@ pub mod module_key;
 pub mod gl_probe;
 pub mod host;
 pub mod identity;
+pub mod liveplay;
 pub mod rt;
 pub mod settings;
 pub mod shared;
