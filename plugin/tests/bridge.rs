@@ -261,6 +261,58 @@ fn join_by_code_waits_for_the_host_then_gets_in() {
 }
 
 #[test]
+fn a_public_session_is_found_and_joined_by_search() {
+    use farwire::net::Client;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let relay = listener.local_addr().unwrap().to_string();
+    std::thread::spawn(move || run_relay(listener, None));
+
+    let mut host = instance(&relay, 48_000, Mode::Send, "Mike");
+    let mut guest = instance(&relay, 48_000, Mode::Receive, "Ana");
+    host.shared.send(Cmd::CreateRoom("demo".into()));
+    tick_until(&mut [&mut host], "the code is claimed", |i| i[0].shared.snapshot.lock().room.as_ref().map_or(false, |r| r.code.is_some()));
+    for _ in 0..50 {
+        host.engine.tick();
+    }
+    assert!(Client::browse(&relay, "").unwrap().is_empty(), "sessions start private");
+    assert!(host.shared.snapshot.lock().room.as_ref().unwrap().listing.is_empty());
+
+    // The host makes it public with a title and tags.
+    {
+        let mut c = host.config.write();
+        c.public = true;
+        c.public_title = "Sunday beats".into();
+        c.public_tags = "hip-hop, 90 BPM, looking for keys".into();
+    }
+    let found = |q: &str| Client::browse(&relay, q).unwrap();
+    tick_until(&mut [&mut host], "the session is listed, and the window says so", |i| {
+        !found("keys").is_empty() && i[0].shared.snapshot.lock().room.as_ref().unwrap().listing.starts_with("listed")
+    });
+    let s = found("sunday")[0].clone();
+    assert_eq!((s.title.as_str(), s.host_name.as_str(), s.people), ("Sunday beats", "Mike", 1));
+    assert_eq!(s.tags, vec!["hip-hop", "90 BPM", "looking for keys"]);
+
+    // Someone finds it and asks to join, as the window's button does; the host lets them in.
+    guest.shared.send(Cmd::Join(farwire::room::code_link(&relay, &s.code)));
+    tick_until(&mut [&mut host, &mut guest], "the host sees the request", |i| !i[0].shared.snapshot.lock().room.as_ref().unwrap().knocks.is_empty());
+    let (who, _) = host.shared.snapshot.lock().room.clone().unwrap().knocks[0].clone();
+    host.shared.send(Cmd::Admit(who));
+    tick_until(&mut [&mut host, &mut guest], "the listing counts two people", |_| found("").first().map_or(false, |s| s.people == 2));
+    assert!(guest.shared.snapshot.lock().room.as_ref().unwrap().is_member);
+    assert!(Client::browse(&relay, "").unwrap().len() == 1, "a guest never lists the session");
+
+    // Private again: off the list.
+    host.config.write().public = false;
+    tick_until(&mut [&mut host, &mut guest], "the session is unlisted", |_| found("").is_empty());
+
+    // A new session starts private, even after a public one.
+    host.config.write().public = true;
+    tick_until(&mut [&mut host], "listed again", |_| !found("").is_empty());
+    host.shared.send(Cmd::CreateRoom("next".into()));
+    tick_until(&mut [&mut host], "the new session is private", |i| !i[0].config.read().public && found("").is_empty());
+}
+
+#[test]
 fn receive_mode_respects_monitor_gain_and_input_thru() {
     let shared = Shared::new();
     let (to_net, _from_rt) = rtrb::RingBuffer::new(64);

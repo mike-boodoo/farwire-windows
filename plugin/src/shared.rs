@@ -86,6 +86,15 @@ pub struct Config {
     /// Saved with the project, like the invite secret.
     #[serde(default)]
     pub feature_token: String,
+    /// Host: the session is public, listed on its relay with this title and tags so anyone
+    /// can find it and ask to join. Private (the default) unless the host turns this on.
+    #[serde(default)]
+    pub public: bool,
+    #[serde(default)]
+    pub public_title: String,
+    /// Comma-separated: genre, tempo, "looking for vocals", the DAW…
+    #[serde(default)]
+    pub public_tags: String,
 }
 
 impl Config {
@@ -299,6 +308,21 @@ pub struct RoomView {
     pub removed: Vec<String>,
     /// People knocking (host only): who and the name they gave.
     pub knocks: Vec<(Actor, String)>,
+    /// Host: the session is set to public.
+    pub public: bool,
+    /// Host: where the public listing stands, in words.
+    pub listing: String,
+}
+
+/// The window's search of public sessions.
+#[derive(Clone, Debug, Default)]
+pub struct BrowseView {
+    /// The relay searched.
+    pub relay: String,
+    pub busy: bool,
+    pub searched: bool,
+    pub error: String,
+    pub results: Vec<farwire::room::PublicSession>,
 }
 
 /// What the editor draws. Rebuilt by the network thread a few times a second.
@@ -347,6 +371,8 @@ pub struct Shared {
     pub audio_out_peak: AtomicU32,
     pub midi_in_count: AtomicU64,
     pub snapshot: Mutex<Snapshot>,
+    /// Public sessions found by the last search.
+    pub browse: Mutex<BrowseView>,
     pub commands: Mutex<Vec<Cmd>>,
     /// The preloaded effect the feature server has swapped in.
     pub feature: crate::feature::FeatureSlot,

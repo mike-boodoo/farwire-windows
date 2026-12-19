@@ -307,6 +307,7 @@ pages can't drive it.
 
 - `core/tests/e2e.rs`: ownership rules, forged and tampered ops, live then lossless takes, convergence under shuffled delivery.
 - `core/tests/rooms.rs`: links and codes, joining by link, knocking and admission through a real relay, waiting changes, forged and stolen invite proofs, wrong genesis, nothing readable on the wire or in the relay's files, removal identical across 60 shuffled delivery orders.
+- `core/tests/public.rs`: public sessions: listing, search (also as `GET /sessions` JSON), updates, unlisting, leaving with the host's connection, refusing listings not signed by the host or for another room's code, one listing per host, limits.
 - `core/tests/relay_net.rs`: relay addresses and `farwires://` and `farwire+wss://` links, a session over a TLS relay and over WebSockets (plain, and behind an HTTPS proxy like Render's), big frames crossing a TLS relay in both directions at once, a session moved to another relay with its whole history (changes, takes, members), and `--check` telling a relay from something else.
 - `api.rs` also has `two_computers_through_a_public_relay`, which does nothing unless told its role: CI (`.github/workflows/public-relay.yml`) runs it on two machines at once, a Linux host and a Windows guest, meeting at the public relay on Render. The host starts a session and claims a code; the guest joins with it and is let in; the guest hears the host's guitar and keyboard live, then from the finished takes on its own timeline, and the host hears the guest.
 - `plugin/tests/update.rs`: updating from a release served behind redirects, as GitHub does: both installed formats replaced and files in use moved aside then cleared; a download that doesn't match its checksum, or a release missing a format, changes nothing.
@@ -317,7 +318,7 @@ pages can't drive it.
 - `core/tests/midi.rs`: MIDI takes arrive live then as the signed, published event list; only voice messages travel; repeated live frames aren't doubled; a published list arriving before its end op is adopted; a forged list is refused; MIDI is sealed inside a room.
 - `devhost` (`api.rs`): two virtual DAWs at 48 and 44.1 kHz put in one session by the dev server; the receiver hears the take live, then plays it from its own timeline. Ana's on-screen keyboard plays the instrument in Ben's DAW live, then from the take on Ben's transport. `synth.rs`: the instrument and its sustain pedal.
 - `plugin/tests/midi.rs`: a keyboard at 48 kHz playing an instrument at 44.1 kHz through a real relay: live with the played spacing to the sample, the held note released when the player stops, the take placed on the receiver's timeline with a closing note off, no allocation on the audio thread. Also: notes released when the transport jumps or stops, MIDI thru, releasing notes when the mode changes, and resetting live timing after a pause.
-- `plugin/tests/bridge.rs`: joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
+- `plugin/tests/bridge.rs`: a public session found by search and joined (as the window's Ask to join does), its head count updating, unlisted when made private, and a new session starting private; joining by code through the plugin's own commands (knock, let in, remove, leave), and two plugin instances (48 kHz sender, 44.1 kHz receiver) through a real relay, driven like a DAW. Checks that the audio thread never allocates, the live stream, B's effect added mid-take, attribution, timeline placement, filtered playback, jitter buffering and ring overflow.
 
 ## Remote features (preloaded effects)
 
@@ -467,6 +468,20 @@ Sessions work like meeting rooms:
   carries no secret, so joining by code means knocking. The host presses
   "Let in", which records the admission and seals the room key to the
   newcomer's identity.
+- **Public or private**: every session starts private, and only people given the link
+  or code can find it. The host can make it **public** under Visibility in the Meeting,
+  with a title and tags (genre, tempo, "looking for vocals", the DAW). The plugin then
+  lists it on its relay, signed with the host's key: the relay checks the signature
+  against the room's genesis and that the code is this room's, so nobody else (not even
+  someone in the session) can list it. A listing lasts only while the host is connected:
+  it goes when the host disconnects or switches back to private, so the list never shows
+  dead sessions. Anyone can search the list in **Find a public session** in the plugin
+  window, or on the website's Public sessions page, and **Ask to join**: that knocks
+  with the code, and the host still lets each person in. One listing per host; titles up
+  to 80 characters, up to 8 tags of 24; the relay's per-address limit applies. The
+  relay answers `GET /sessions?q=words` on its web address (`https://farwire-relay.onrender.com/sessions`)
+  with the list as JSON, readable from any web page. A relay from before this change
+  says it doesn't list sessions; the public one has it once this is deployed.
 - **Rules every replica enforces**: only members' changes count. A
   non-member's changes wait until they're admitted. When the host removes
   someone, their changes made after that stop counting, on every replica, in

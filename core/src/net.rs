@@ -7,7 +7,8 @@
 //! traffic out.
 
 use crate::peer::{Frame, Peer};
-use crate::room::RoomId;
+use crate::crdt::{short_id, Actor};
+use crate::room::{Listing, PublicSession, RoomId};
 use crate::tls::ServerTls;
 use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
@@ -27,6 +28,9 @@ const CLIENT_QUEUE: usize = 4096;
 const CODE_LIFETIME_SECS: u64 = 30 * 24 * 3600;
 /// Each code lookup waits this long, so guessing codes is slow.
 const LOOKUP_DELAY: Duration = Duration::from_millis(250);
+/// Most sessions in the public list at once, and most returned by one search.
+const MAX_LISTINGS: usize = 2000;
+const MAX_BROWSE: usize = 200;
 /// A new connection has this long to finish TLS and say which room it wants.
 const HELLO_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -319,6 +323,94 @@ impl Directory {
     }
 }
 
+/// A session in the public list, and the connections keeping it there.
+struct PublicEntry {
+    host: Actor,
+    session: PublicSession,
+    since: u64,
+    holders: Vec<u64>,
+}
+
+/// The public list. Only in memory: a listing lasts while its host is connected, so
+/// there is nothing to keep across a restart, and the list never shows dead sessions.
+#[derive(Default)]
+struct Listings {
+    by_room: HashMap<RoomId, PublicEntry>,
+}
+
+impl Listings {
+    /// Lists (or updates) `room` for connection `conn`. One listing per host: listing
+    /// another room takes their earlier one down.
+    fn put(&mut self, conn: u64, room: RoomId, host: Actor, l: &Listing) -> bool {
+        self.by_room.retain(|r, e| *r == room || e.host != host);
+        if !self.by_room.contains_key(&room) && self.by_room.len() >= MAX_LISTINGS {
+            return false;
+        }
+        let e = self.by_room.entry(room).or_insert_with(|| PublicEntry {
+            host,
+            session: PublicSession { code: String::new(), title: String::new(), tags: Vec::new(), host_name: String::new(), host: String::new(), people: 0, listed_secs: 0 },
+            since: now_secs(),
+            holders: Vec::new(),
+        });
+        e.session = PublicSession {
+            code: l.code.clone(),
+            title: l.title.clone(),
+            tags: l.tags.clone(),
+            host_name: l.host_name.clone(),
+            host: short_id(&host),
+            people: l.people.min(1000),
+            listed_secs: 0,
+        };
+        if !e.holders.contains(&conn) {
+            e.holders.push(conn);
+        }
+        true
+    }
+
+    /// The connection is gone or asked to unlist: its listings go once nobody holds them.
+    fn release(&mut self, conn: u64) {
+        for e in self.by_room.values_mut() {
+            e.holders.retain(|h| *h != conn);
+        }
+        self.by_room.retain(|_, e| !e.holders.is_empty());
+    }
+
+    /// Matching sessions, busiest first, then the longest listed.
+    fn browse(&self, query: &str) -> Vec<PublicSession> {
+        let now = now_secs();
+        let mut out: Vec<(u64, PublicSession)> = self
+            .by_room
+            .values()
+            .filter(|e| e.session.matches(query))
+            .map(|e| (e.since, PublicSession { listed_secs: now.saturating_sub(e.since), ..e.session.clone() }))
+            .collect();
+        out.sort_by(|a, b| b.1.people.cmp(&a.1.people).then(a.0.cmp(&b.0)).then(a.1.code.cmp(&b.1.code)));
+        out.into_iter().take(MAX_BROWSE).map(|(_, s)| s).collect()
+    }
+}
+
+/// `%20`, `+` and the like in a query string.
+fn url_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'+' => out.push(b' '),
+            b'%' if i + 2 < b.len() => match u8::from_str_radix(std::str::from_utf8(&b[i + 1..i + 3]).unwrap_or("x"), 16) {
+                Ok(v) => {
+                    out.push(v);
+                    i += 2;
+                }
+                Err(_) => out.push(b'%'),
+            },
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// A relay: every frame from one member of a room goes to the others. It cannot forge
 /// session changes, because ops are signed by their authors, and it cannot read them,
 /// because they're sealed with the room key. With a data directory, rooms survive restarts.
@@ -327,6 +419,7 @@ impl Directory {
 pub struct Relay {
     rooms: Mutex<HashMap<String, Room>>,
     directory: Mutex<Directory>,
+    listings: Mutex<Listings>,
     data_dir: Option<PathBuf>,
     next_id: AtomicU64,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
@@ -341,6 +434,7 @@ impl Relay {
         Arc::new(Self {
             rooms: Mutex::default(),
             directory: Mutex::new(Directory::open(data_dir.as_deref())),
+            listings: Mutex::default(),
             data_dir,
             next_id: AtomicU64::new(0),
             per_ip: Mutex::default(),
@@ -394,7 +488,7 @@ impl Relay {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let Ok(conn) = Conn::plain(stream) else { return };
                 let peer = conn.socket.peer_addr().ok().map(|a| a.ip());
-                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded) else {
+                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded, &|target| relay.web(target)) else {
                     let _ = conn.socket.shutdown(std::net::Shutdown::Both);
                     return;
                 };
@@ -406,6 +500,35 @@ impl Relay {
                 relay.serve_client(Conn { reader: Box::new(r), writer: Box::new(w), socket: conn.socket });
             });
         }
+    }
+
+    /// The public sessions matching `query`.
+    pub fn browse(&self, query: &str) -> Vec<PublicSession> {
+        let query: String = query.chars().take(200).collect();
+        self.listings.lock().unwrap().browse(&query)
+    }
+
+    /// Web requests on the WebSocket port: `GET /sessions` (optionally `?q=words`) lists
+    /// the public sessions as JSON, so a web page can show them.
+    fn web(&self, target: &str) -> Option<String> {
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        if path.trim_end_matches('/') != "/sessions" {
+            return None;
+        }
+        let q = query.split('&').find_map(|kv| kv.strip_prefix("q=")).map(url_decode).unwrap_or_default();
+        let list: Vec<String> = self.browse(&q).iter().map(PublicSession::to_json).collect();
+        Some(format!("{{\"sessions\":[{}]}}", list.join(",")))
+    }
+
+    /// A host's listing for the room this connection is in: checked, then kept while the connection lasts.
+    fn list(&self, conn: u64, room: &str, l: &Listing) {
+        let Some(room_id) = crate::room::parse_room_hex(room) else { return };
+        let Ok(host) = crate::room::verify_listing(&room_id, l) else { return };
+        // The code must be this room's, so nobody can put someone else's session in the list.
+        if self.directory.lock().unwrap().live(&l.code) != Some(room_id) {
+            return;
+        }
+        self.listings.lock().unwrap().put(conn, room_id, host, l);
     }
 
     /// Counts the connection against its address, or turns it away.
@@ -431,6 +554,11 @@ impl Relay {
             Ok(Frame::Register { code, room }) => {
                 let ok = crate::room::normalize_code(&code).map_or(false, |c| self.directory.lock().unwrap().claim(&c, room));
                 let _ = conn.writer.write_all(&encode(&Frame::Registered { ok }));
+                let _ = conn.writer.flush();
+                return;
+            }
+            Ok(Frame::Browse { query }) => {
+                let _ = conn.writer.write_all(&encode(&Frame::Sessions { sessions: self.browse(&query) }));
                 let _ = conn.writer.flush();
                 return;
             }
@@ -480,6 +608,17 @@ impl Relay {
 
         while let Ok(raw) = read_raw(&mut reader) {
             let kind = bincode::deserialize::<Frame>(&raw);
+            match &kind {
+                Ok(Frame::Listing(l)) => {
+                    self.list(id, &room, l);
+                    continue;
+                }
+                Ok(Frame::Unlist) => {
+                    self.listings.lock().unwrap().release(id);
+                    continue;
+                }
+                _ => {}
+            }
             let keep = kind.as_ref().map_or(false, is_kept);
             let relayed = keep || matches!(kind, Ok(Frame::Audio { .. }) | Ok(Frame::Sealed { .. }));
             if !relayed {
@@ -514,6 +653,7 @@ impl Relay {
         if let Some(r) = self.rooms.lock().unwrap().get_mut(&room) {
             r.members.retain(|m| m.id != id);
         }
+        self.listings.lock().unwrap().release(id);
         let _ = socket.shutdown(std::net::Shutdown::Both);
     }
 }
@@ -663,6 +803,20 @@ impl Client {
         }
     }
 
+    /// The relay's public sessions matching `query` (empty: all of them).
+    pub fn browse(addr: &str, query: &str) -> io::Result<Vec<PublicSession>> {
+        // Long enough for a relay on a free plan to wake up.
+        match Self::one_shot_timeout(addr, &Frame::Browse { query: query.to_string() }, Duration::from_secs(75)) {
+            Ok(Frame::Sessions { sessions }) => Ok(sessions),
+            Ok(_) => Err(io::Error::new(io::ErrorKind::InvalidData, "unexpected reply")),
+            // A relay from before public sessions closes the connection instead.
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "this relay doesn't list public sessions yet (it needs updating)"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     /// Asks the relay which room a short code belongs to.
     pub fn lookup(addr: &str, code: &str) -> io::Result<Option<RoomId>> {
         match Self::one_shot(addr, &Frame::Lookup { code: code.to_string() })? {
@@ -672,7 +826,11 @@ impl Client {
     }
 
     fn one_shot(addr: &str, request: &Frame) -> io::Result<Frame> {
-        let mut conn = Conn::open(addr, Duration::from_secs(5))?;
+        Self::one_shot_timeout(addr, request, Duration::from_secs(5))
+    }
+
+    fn one_shot_timeout(addr: &str, request: &Frame, timeout: Duration) -> io::Result<Frame> {
+        let mut conn = Conn::open(addr, timeout)?;
         conn.writer.write_all(&encode(request))?;
         conn.writer.flush()?;
         let reply = read_frame(&mut conn.reader);

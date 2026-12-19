@@ -37,6 +37,10 @@ struct Ui {
     /// The public relay box, and what saving it said.
     public_relay: String,
     public_note: String,
+    /// The public listing's title and tags as typed, and the public-session search box.
+    public_title: String,
+    public_tags: String,
+    browse_query: String,
 }
 
 const GREEN: Color32 = Color32::from_rgb(90, 200, 120);
@@ -76,6 +80,9 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
         feature_token: String::new(),
         public_relay: crate::settings::public_relay().unwrap_or_default(),
         public_note: String::new(),
+        public_title: String::new(),
+        public_tags: String::new(),
+        browse_query: String::new(),
     };
     create_egui_editor_with_srgb(
         params.editor_state.clone(),
@@ -97,6 +104,8 @@ pub fn create(params: Arc<FarwireParams>, shared: Arc<Shared>) -> Option<Box<dyn
             ui.channel_name = c.channel_name.clone();
             ui.feature_server = c.feature_server.clone();
             ui.feature_token = c.feature_token.clone();
+            ui.public_title = c.public_title.clone();
+            ui.public_tags = c.public_tags.clone();
         },
         |ctx, setter, ui| {
             ctx.request_repaint_after(Duration::from_millis(50));
@@ -232,6 +241,11 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
                     });
                     ui.end_row();
                 }
+                if room.is_host {
+                    ui.label(RichText::new("Visibility").weak());
+                    draw_visibility(ui, st, &room);
+                    ui.end_row();
+                }
                 ui.label(RichText::new(format!("People ({})", room.members.len())).weak());
                 ui.vertical(|ui| {
                     for m in &room.members {
@@ -302,6 +316,9 @@ fn draw(ui: &mut egui::Ui, setter: &ParamSetter, st: &mut Ui) {
             });
         }
     });
+
+    // ---- public sessions anyone can ask to join ----
+    draw_browse(ui, st, snap.room.as_ref());
 
     // ---- the development environment: local relay and the virtual mixer ----
     draw_dev_env(ui, st, &snap);
@@ -845,6 +862,134 @@ fn public_relay_box(ui: &mut egui::Ui, st: &mut Ui) {
 
 /// The answer to the last public relay check, when it comes.
 static PENDING_NOTE: parking_lot::Mutex<Option<Arc<parking_lot::Mutex<String>>>> = parking_lot::Mutex::new(None);
+
+/// Host: private (only people given the link or code) or public (listed on the relay,
+/// so anyone can find it and ask to join), with the listing's title and tags.
+fn draw_visibility(ui: &mut egui::Ui, st: &mut Ui, room: &crate::shared::RoomView) {
+    ui.vertical(|ui| {
+        let mut public = room.public;
+        ui.horizontal(|ui| {
+            let private = ui.radio_value(&mut public, false, "Private").on_hover_text("Only people you give the invite link or code to can join");
+            let listed = ui.radio_value(&mut public, true, "Public").on_hover_text(
+                "Listed on the relay: anyone can find it in the plugin or on the website and ask to join. You still let each person in.",
+            );
+            if private.changed() || listed.changed() {
+                let mut c = st.params.config.write();
+                c.public = public;
+                // Sync the boxes with what is saved (another instance may have changed it).
+                if public && st.public_title.trim().is_empty() {
+                    st.public_title = c.public_title.clone();
+                    st.public_tags = c.public_tags.clone();
+                }
+            }
+        });
+        if !public {
+            return;
+        }
+        let title = ui.add(egui::TextEdit::singleline(&mut st.public_title).hint_text(room.name.as_str()).desired_width(260.0)).on_hover_text("The title people see when they search");
+        let tags = ui
+            .add(egui::TextEdit::singleline(&mut st.public_tags).hint_text("tags: lo-fi, 85 BPM, looking for vocals, Ableton").desired_width(260.0))
+            .on_hover_text("Comma-separated, up to 8: genre, tempo, who you're looking for, your DAW…");
+        if title.changed() || tags.changed() {
+            let mut c = st.params.config.write();
+            c.public_title = st.public_title.trim().chars().take(farwire::room::MAX_TITLE).collect();
+            c.public_tags = st.public_tags.clone();
+        }
+        if !room.listing.is_empty() {
+            ui.label(RichText::new(&room.listing).weak());
+        }
+        let relay = st.params.config.read().relay.clone();
+        if !matches!(reach(&relay), Reach::Anywhere) {
+            ui.label(RichText::new("The session is on a relay only nearby computers can reach, so people elsewhere won't see it. Open it to anyone under Development environment.").color(AMBER));
+        }
+        ui.label(RichText::new("Anyone who finds it can ask to join; you still say yes or no.").weak());
+    });
+}
+
+/// Searches the public relay's list of public sessions, and asks to join one.
+fn draw_browse(ui: &mut egui::Ui, st: &mut Ui, room: Option<&crate::shared::RoomView>) {
+    let in_session = room.is_some();
+    let my_code = room.and_then(|r| r.code.clone());
+    egui::CollapsingHeader::new("Find a public session").default_open(!in_session).show(ui, |ui| {
+        let view = st.shared.browse.lock().clone();
+        let mut go = false;
+        ui.horizontal(|ui| {
+            let r = ui.add(egui::TextEdit::singleline(&mut st.browse_query).hint_text("genre, tempo, DAW, name… (empty: everything)").desired_width(260.0));
+            go = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            go |= ui.add_enabled(!view.busy, egui::Button::new(if view.searched { "Search again" } else { "Search" })).clicked();
+        });
+        if go {
+            search_public(st);
+        }
+        if view.busy {
+            ui.label(RichText::new(format!("Searching {}… (a sleeping relay can take up to a minute to wake)", view.relay)).weak());
+        } else if !view.error.is_empty() {
+            ui.label(RichText::new(&view.error).color(RED));
+        } else if view.searched && view.results.is_empty() {
+            ui.label(RichText::new("No public sessions match. Hosts can make a session public under Visibility in their Meeting.").weak());
+        }
+        for s in &view.results {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(&s.title).strong());
+                ui.label(RichText::new(format!("hosted by {} · {} {}", s.host_name, s.people, if s.people == 1 { "person" } else { "people" })).weak())
+                    .on_hover_text(format!("Host ID {} · code {}", s.host, s.code));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if my_code.as_deref() == Some(s.code.as_str()) {
+                        ui.label(RichText::new("your session").weak());
+                        return;
+                    }
+                    let ask = ui.button("Ask to join").on_hover_text(if in_session {
+                        "Leaves your current session and asks this host to let you in"
+                    } else {
+                        "Asks the host to let you in; you join once they say yes"
+                    });
+                    if ask.clicked() {
+                        {
+                            let mut c = st.params.config.write();
+                            c.relay = view.relay.clone();
+                            if !st.name.trim().is_empty() {
+                                c.display_name = st.name.trim().to_string();
+                            }
+                        }
+                        st.shared.send(Cmd::Join(farwire::room::code_link(&view.relay, &s.code)));
+                    }
+                });
+            });
+            if !s.tags.is_empty() {
+                ui.label(RichText::new(s.tags.join(" · ")).small());
+            }
+        }
+    });
+}
+
+/// Runs one search on its own thread: a sleeping relay can take a minute to answer,
+/// and neither the window nor the network thread may wait for it.
+fn search_public(st: &Ui) {
+    let relay = crate::settings::public_relay().unwrap_or_else(|| st.params.config.read().relay.trim().to_string());
+    let shared = st.shared.clone();
+    {
+        let mut b = shared.browse.lock();
+        if b.busy {
+            return;
+        }
+        if relay.is_empty() {
+            b.error = "No public relay is set (Development environment).".into();
+            return;
+        }
+        *b = crate::shared::BrowseView { relay: relay.clone(), busy: true, searched: true, ..Default::default() };
+    }
+    let query = st.browse_query.trim().to_string();
+    let _ = std::thread::Builder::new().name("farwire-browse".into()).spawn(move || {
+        let result = farwire::net::Client::browse(&relay, &query);
+        let mut b = shared.browse.lock();
+        b.busy = false;
+        match result {
+            Ok(list) => b.results = list,
+            Err(e) => b.error = format!("Couldn't search {relay}: {e}"),
+        }
+    });
+}
 
 fn read_clipboard() -> Option<String> {
     use copypasta::ClipboardProvider;
