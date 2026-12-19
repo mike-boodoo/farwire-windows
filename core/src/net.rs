@@ -327,6 +327,8 @@ impl Directory {
 pub struct Relay {
     rooms: Mutex<HashMap<String, Room>>,
     directory: Mutex<Directory>,
+    /// Sessions listed on the relay's web site.
+    listings: Mutex<crate::site::Listings>,
     data_dir: Option<PathBuf>,
     next_id: AtomicU64,
     per_ip: Mutex<HashMap<IpAddr, usize>>,
@@ -341,6 +343,7 @@ impl Relay {
         Arc::new(Self {
             rooms: Mutex::default(),
             directory: Mutex::new(Directory::open(data_dir.as_deref())),
+            listings: Mutex::default(),
             data_dir,
             next_id: AtomicU64::new(0),
             per_ip: Mutex::default(),
@@ -394,7 +397,8 @@ impl Relay {
                 let _ = stream.set_write_timeout(Some(Duration::from_secs(30)));
                 let Ok(conn) = Conn::plain(stream) else { return };
                 let peer = conn.socket.peer_addr().ok().map(|a| a.ip());
-                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded) else {
+                let web = |req: &crate::ws::WebRequest| relay.web(req);
+                let Ok(crate::ws::Incoming::Socket(r, w, forwarded)) = crate::ws::accept(conn.reader, conn.writer, trust_forwarded, &web) else {
                     let _ = conn.socket.shutdown(std::net::Shutdown::Both);
                     return;
                 };
@@ -406,6 +410,15 @@ impl Relay {
                 relay.serve_client(Conn { reader: Box::new(r), writer: Box::new(w), socket: conn.socket });
             });
         }
+    }
+
+    /// The relay's web site (see [`crate::site`]), on its WebSocket port.
+    fn web(&self, req: &crate::ws::WebRequest) -> crate::ws::WebResponse {
+        if req.method == "POST" {
+            // Listing says whether a code exists, so it's as slow as a lookup.
+            thread::sleep(LOOKUP_DELAY);
+        }
+        self.listings.lock().unwrap().handle(req, self, now_secs())
     }
 
     /// Counts the connection against its address, or turns it away.
@@ -515,6 +528,15 @@ impl Relay {
             r.members.retain(|m| m.id != id);
         }
         let _ = socket.shutdown(std::net::Shutdown::Both);
+    }
+}
+
+impl crate::site::Rooms for Relay {
+    fn room_of(&self, code: &str) -> Option<RoomId> {
+        self.directory.lock().unwrap().live(code)
+    }
+    fn connected(&self, room: &RoomId) -> usize {
+        self.rooms.lock().unwrap().get(&crate::room::room_hex(room)).map_or(0, |r| r.members.len())
     }
 }
 

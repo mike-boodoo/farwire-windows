@@ -366,7 +366,43 @@ fn a_websocket_relay_answers_web_requests_with_a_page() {
     s.write_all(b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
     let mut page = String::new();
     s.read_to_string(&mut page).unwrap();
-    assert!(page.starts_with("HTTP/1.1 200") && page.contains("farwire relay"), "{page}");
+    assert!(page.starts_with("HTTP/1.1 200") && page.contains("farwire</span> open sessions"), "{page}");
     // And a plain TCP client (no WebSocket) is turned away rather than left hanging.
     assert!(Client::ping(&format!("127.0.0.1:{port}")).is_err());
+}
+
+/// One plain HTTP request to the relay's web port: (status line, body).
+fn http(port: u16, method: &str, target: &str, form: &str) -> (String, String) {
+    use std::io::{Read, Write};
+    let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(s, "{method} {target} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/x-www-form-urlencoded\r\nContent-Length: {}\r\n\r\n{form}", form.len()).unwrap();
+    let mut out = String::new();
+    s.read_to_string(&mut out).unwrap();
+    let (head, body) = out.split_once("\r\n\r\n").unwrap();
+    (head.lines().next().unwrap().to_string(), body.to_string())
+}
+
+#[test]
+fn the_relay_site_lists_open_sessions() {
+    let (ws, port) = ws_relay();
+    let (status, page) = http(port, "GET", "/", "");
+    assert!(status.contains("200") && page.contains("open sessions"), "{status}");
+    assert_eq!(http(port, "GET", "/healthz", "").1, "ok\n");
+
+    let room_id = [7u8; 32];
+    assert!(Client::register(&ws, "555-123-4567", room_id).unwrap());
+    // Nobody is in the session yet: it can't be listed.
+    let (status, body) = http(port, "POST", "/sessions", "code=5551234567&title=Night+session&tags=lofi,keys");
+    assert!(status.contains("409"), "{status} {body}");
+
+    let member = Client::connect(&ws, &room::room_hex(&room_id)).unwrap();
+    let (status, body) = http(port, "POST", "/sessions", "code=5551234567&title=Night+session&tags=lofi,keys");
+    assert!(status.contains("200"), "{status} {body}");
+    let (_, found) = http(port, "GET", "/sessions?q=lofi", "");
+    assert!(found.contains("\"code\":\"555-123-4567\"") && found.contains("\"connected\":1"), "{found}");
+    assert_eq!(http(port, "GET", "/sessions?q=drums", "").1, "[]");
+
+    // Once everyone has left, it no longer shows.
+    drop(member);
+    wait_until("the listing hides", || http(port, "GET", "/sessions", "").1 == "[]");
 }

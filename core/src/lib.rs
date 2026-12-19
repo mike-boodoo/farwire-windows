@@ -18,6 +18,7 @@ pub mod net;
 pub mod peer;
 pub mod reverb;
 pub mod room;
+pub mod site;
 pub mod tls;
 pub mod update;
 pub mod ws;

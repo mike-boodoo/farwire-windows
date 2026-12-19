@@ -230,6 +230,41 @@ pub fn connect(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Sen
     Ok(pair(reader, writer, true))
 }
 
+/// Largest body read from a plain web request (a form post).
+const MAX_WEB_BODY: usize = 8 * 1024;
+
+/// A plain web request (not a WebSocket upgrade) that came in on a WebSocket port.
+pub struct WebRequest {
+    pub method: String,
+    /// The path without its query, e.g. `/sessions`.
+    pub path: String,
+    /// The query string after `?`, undecoded.
+    pub query: String,
+    pub headers: String,
+    pub body: Vec<u8>,
+    /// The client's address as the proxy in front reported it, if asked to trust one.
+    pub forwarded: Option<std::net::IpAddr>,
+}
+
+impl WebRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        header(&self.headers, name)
+    }
+}
+
+/// The answer to a [`WebRequest`].
+pub struct WebResponse {
+    pub status: &'static str,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl WebResponse {
+    pub fn new(status: &'static str, content_type: &'static str, body: impl Into<Vec<u8>>) -> Self {
+        Self { status, content_type, body: body.into() }
+    }
+}
+
 /// What came in on a WebSocket port.
 pub enum Incoming {
     /// A WebSocket, and the client's address as the proxy in front reported it, if asked to trust one.
@@ -239,13 +274,42 @@ pub enum Incoming {
 }
 
 /// Answers the HTTP request on a new connection: a WebSocket upgrade becomes a socket;
-/// anything else gets a short page saying what this is.
-pub fn accept(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send>, trust_forwarded: bool) -> io::Result<Incoming> {
+/// anything else is answered by `web`.
+pub fn accept(
+    mut reader: Box<dyn Read + Send>,
+    mut writer: Box<dyn Write + Send>,
+    trust_forwarded: bool,
+    web: &dyn Fn(&WebRequest) -> WebResponse,
+) -> io::Result<Incoming> {
     let req = read_headers(&mut reader)?;
     let upgrade = header(&req, "Upgrade").map_or(false, |v| v.eq_ignore_ascii_case("websocket"));
+    // The proxy adds the address it saw last; earlier entries could be anything.
+    let forwarded = trust_forwarded
+        .then(|| header(&req, "X-Forwarded-For"))
+        .flatten()
+        .and_then(|v| v.rsplit(',').next())
+        .and_then(|ip| ip.trim().parse().ok());
     let Some(key) = header(&req, "Sec-WebSocket-Key").filter(|_| upgrade) else {
-        let body = "farwire relay: connect a DAW to wss:// at this address\n";
-        write!(writer, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len())?;
+        let mut parts = req.lines().next().unwrap_or("").split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let target = parts.next().unwrap_or("/");
+        let (path, query) = target.split_once('?').unwrap_or((target, ""));
+        let len = header(&req, "Content-Length").and_then(|v| v.parse::<usize>().ok()).unwrap_or(0);
+        let res = if len > MAX_WEB_BODY {
+            WebResponse::new("413 Payload Too Large", "text/plain; charset=utf-8", "too long\n")
+        } else {
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body)?;
+            web(&WebRequest { method, path: path.to_string(), query: query.to_string(), headers: req.clone(), body, forwarded })
+        };
+        write!(
+            writer,
+            "HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+            res.status,
+            res.content_type,
+            res.body.len()
+        )?;
+        writer.write_all(&res.body)?;
         writer.flush()?;
         return Ok(Incoming::Answered);
     };
@@ -255,12 +319,6 @@ pub fn accept(mut reader: Box<dyn Read + Send>, mut writer: Box<dyn Write + Send
         accept_key(key)
     )?;
     writer.flush()?;
-    // The proxy adds the address it saw last; earlier entries could be anything.
-    let forwarded = trust_forwarded
-        .then(|| header(&req, "X-Forwarded-For"))
-        .flatten()
-        .and_then(|v| v.rsplit(',').next())
-        .and_then(|ip| ip.trim().parse().ok());
     let (r, w) = pair(reader, writer, false);
     Ok(Incoming::Socket(r, w, forwarded))
 }

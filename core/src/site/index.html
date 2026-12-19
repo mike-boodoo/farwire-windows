@@ -1,0 +1,227 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>farwire: open sessions</title>
+<style>
+  :root {
+    --bg: #15171a; --panel: #1e2125; --line: #2c3036; --text: #e6e8eb; --dim: #9aa1aa;
+    --amber: #f0a830; --amber-dim: #6b5020; --green: #5cc98a; --red: #e86a5f;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); line-height: 1.45; }
+  main { max-width: 760px; margin: 0 auto; padding: 32px 20px 64px; }
+  h1 { font-size: 26px; margin: 0 0 4px; letter-spacing: -0.01em; }
+  h1 span { color: var(--amber); }
+  h2 { font-size: 17px; margin: 40px 0 12px; }
+  p.lede { color: var(--dim); margin: 0 0 24px; }
+  input, button { font: inherit; color: inherit; }
+  input {
+    width: 100%; background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 10px 12px; outline: none;
+  }
+  input:focus { border-color: var(--amber); }
+  button {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 8px;
+    padding: 7px 12px; cursor: pointer; white-space: nowrap;
+  }
+  button:hover { border-color: var(--dim); }
+  button.primary { background: var(--amber); border-color: var(--amber); color: #1a1408; font-weight: 600; }
+  button.primary:hover { filter: brightness(1.08); }
+  .search { position: relative; }
+  .search input { padding-left: 36px; font-size: 16px; }
+  .search svg { position: absolute; left: 12px; top: 50%; transform: translateY(-50%); color: var(--dim); }
+  #status { color: var(--dim); font-size: 14px; margin: 12px 2px; min-height: 20px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line); border-radius: 10px;
+    padding: 14px 16px; margin-bottom: 10px;
+  }
+  .card .top { display: flex; gap: 12px; align-items: baseline; justify-content: space-between; }
+  .card .title { font-weight: 600; font-size: 16px; overflow-wrap: anywhere; }
+  .card .meta { color: var(--dim); font-size: 13px; white-space: nowrap; }
+  .card .meta .dot { display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: var(--green); margin-right: 5px; }
+  .tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+  .tag { font-size: 12px; padding: 2px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--dim); cursor: pointer; }
+  .tag:hover { border-color: var(--amber); color: var(--amber); }
+  .join { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 12px; }
+  .code { font-family: ui-monospace, Menlo, Consolas, monospace; font-size: 15px; letter-spacing: 0.04em; margin-right: 4px; }
+  .mine { font-size: 12px; color: var(--amber); }
+  .empty { color: var(--dim); text-align: center; padding: 28px 12px; border: 1px dashed var(--line); border-radius: 10px; }
+  form { display: grid; gap: 10px; }
+  .row { display: grid; grid-template-columns: 170px 1fr; gap: 10px; }
+  @media (max-width: 560px) { .row { grid-template-columns: 1fr; } }
+  label { font-size: 13px; color: var(--dim); display: block; margin-bottom: 4px; }
+  .note { color: var(--dim); font-size: 13px; }
+  #listResult { font-size: 14px; min-height: 20px; }
+  .ok { color: var(--green); } .err { color: var(--red); }
+  .how { color: var(--dim); font-size: 14px; }
+  .how ol { padding-left: 20px; margin: 6px 0; }
+  .toast {
+    position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); background: var(--amber);
+    color: #1a1408; padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 14px;
+    opacity: 0; transition: opacity .15s; pointer-events: none;
+  }
+  .toast.show { opacity: 1; }
+</style>
+</head>
+<body>
+<main>
+  <h1><span>farwire</span> open sessions</h1>
+  <p class="lede">Sessions that are open right now on this relay. Find one, copy its join link, and paste it into <b>Join</b> in the farwire plugin. The host lets you in.</p>
+
+  <div class="search">
+    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/></svg>
+    <input id="q" type="search" placeholder="Search by title or tag: lofi, vocals, 90 bpm…" autocomplete="off" aria-label="Search sessions">
+  </div>
+  <div id="status">Loading…</div>
+  <div id="results"></div>
+
+  <h2>List your session</h2>
+  <form id="listForm">
+    <div class="row">
+      <div><label for="code">Session code</label><input id="code" name="code" placeholder="123-456-7890" required></div>
+      <div><label for="title">Title</label><input id="title" name="title" maxlength="80" placeholder="Late-night lofi, need a bassist" required></div>
+    </div>
+    <div><label for="tags">Tags, separated by commas (up to 6)</label><input id="tags" name="tags" placeholder="lofi, bass, 85 bpm, Ableton"></div>
+    <div><button class="primary" type="submit">List it</button></div>
+    <div id="listResult"></div>
+  </form>
+  <p class="note">Your code is next to <b>Code</b> in the farwire plugin window when you host on this relay (or paste what its <b>Copy</b> button gives you). Your session must be open in your DAW. Listing it makes the code public, so anyone can knock, but nobody gets in unless you accept them. It's listed until you take it down, or until the session has been empty for 10 minutes (at most a day).</p>
+
+  <div class="how">
+    <h2>Joining a session</h2>
+    <ol>
+      <li>Copy the session's join link.</li>
+      <li>In the farwire plugin window, paste it into <b>Join</b>.</li>
+      <li>Wait for the host to accept you.</li>
+    </ol>
+  </div>
+</main>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = (id) => document.getElementById(id);
+const scheme = location.protocol === "https:" ? "farwire+wss://" : "farwire+ws://";
+const joinLink = (code) => `${scheme}${location.host}/c/${code}`;
+const mine = () => JSON.parse(localStorage.getItem("farwire-listings") || "{}");
+const saveMine = (m) => localStorage.setItem("farwire-listings", JSON.stringify(m));
+
+function el(tag, attrs = {}, ...kids) {
+  const e = document.createElement(tag);
+  for (const [k, v] of Object.entries(attrs)) {
+    if (k === "class") e.className = v;
+    else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
+    else e.setAttribute(k, v);
+  }
+  for (const k of kids) e.append(k);
+  return e;
+}
+
+function ago(s) {
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  return `${Math.floor(s / 3600)} h ago`;
+}
+
+let toastTimer;
+function toast(msg) {
+  const t = $("toast");
+  t.textContent = msg;
+  t.classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => t.classList.remove("show"), 1400);
+}
+
+async function copy(text, what) {
+  try { await navigator.clipboard.writeText(text); toast(`${what} copied`); }
+  catch { prompt(`Copy the ${what.toLowerCase()}:`, text); }
+}
+
+async function takeDown(code) {
+  const token = mine()[code];
+  const body = new URLSearchParams({ code, token });
+  const r = await fetch("/sessions/remove", { method: "POST", body });
+  const m = mine(); delete m[code]; saveMine(m);
+  toast(r.ok ? "Taken down" : "It was already gone");
+  refresh();
+}
+
+function render(list, q) {
+  const box = $("results");
+  box.replaceChildren();
+  $("status").textContent = list.length
+    ? `${list.length} open session${list.length === 1 ? "" : "s"}${q ? ` matching “${q}”` : ""}`
+    : "";
+  if (!list.length) {
+    box.append(el("div", { class: "empty" }, q ? `No open sessions match “${q}”.` : "No sessions are listed right now. List yours below."));
+    return;
+  }
+  const own = mine();
+  for (const s of list) {
+    const tags = el("div", { class: "tags" });
+    for (const t of s.tags) tags.append(el("span", { class: "tag", title: "Search this tag", onclick: () => { $("q").value = t; refresh(); } }, t));
+    const join = el("div", { class: "join" },
+      el("span", { class: "code" }, s.code),
+      el("button", { class: "primary", onclick: () => copy(joinLink(s.code), "Join link") }, "Copy join link"),
+      el("button", { onclick: () => copy(s.code, "Code") }, "Copy code"));
+    if (own[s.code]) {
+      join.append(el("span", { class: "mine" }, "Your listing"), el("button", { onclick: () => takeDown(s.code) }, "Take down"));
+    }
+    box.append(el("div", { class: "card" },
+      el("div", { class: "top" },
+        el("div", { class: "title" }, s.title),
+        el("div", { class: "meta" }, el("span", { class: "dot" }), `${s.connected} connected · ${ago(s.listed)}`)),
+      s.tags.length ? tags : "",
+      join));
+  }
+}
+
+let seq = 0;
+async function refresh() {
+  const q = $("q").value.trim();
+  const mySeq = ++seq;
+  const slow = setTimeout(() => { if (mySeq === seq) $("status").textContent = "Waking the relay up (this can take up to a minute)…"; }, 2500);
+  try {
+    const r = await fetch(`/sessions?q=${encodeURIComponent(q)}`);
+    const list = await r.json();
+    if (mySeq === seq) render(list, q);
+  } catch {
+    if (mySeq === seq) $("status").textContent = "Couldn't reach the relay. Retrying…";
+  } finally {
+    clearTimeout(slow);
+  }
+}
+
+let typing;
+$("q").addEventListener("input", () => { clearTimeout(typing); typing = setTimeout(refresh, 200); });
+
+$("listForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const out = $("listResult");
+  // The plugin's Copy button gives a link ending in /c/<code>; take the code from it.
+  const raw = $("code").value;
+  const code = (raw.includes("/c/") ? raw.split("/c/").pop() : raw).replace(/\D/g, "");
+  const body = new URLSearchParams({ code, title: $("title").value, tags: $("tags").value });
+  const pretty = code.replace(/^(\d{3})(\d{3})(\d{4})$/, "$1-$2-$3");
+  if (mine()[pretty]) body.set("token", mine()[pretty]);
+  out.className = ""; out.textContent = "Listing…";
+  try {
+    const r = await fetch("/sessions", { method: "POST", body });
+    const res = await r.json();
+    if (!r.ok) { out.className = "err"; out.textContent = res.error; return; }
+    const m = mine(); m[res.code] = res.token; saveMine(m);
+    out.className = "ok";
+    out.textContent = `Listed. This browser can take it down again from the list.`;
+    $("q").value = ""; refresh();
+  } catch {
+    out.className = "err"; out.textContent = "Couldn't reach the relay. Try again.";
+  }
+});
+
+refresh();
+setInterval(() => { if (!document.hidden) refresh(); }, 15000);
+</script>
+</body>
+</html>
