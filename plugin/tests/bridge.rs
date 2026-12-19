@@ -276,7 +276,9 @@ fn receive_mode_respects_monitor_gain_and_input_thru() {
     let mut out = vec![0.25f32; BLOCK];
     let info = BlockInfo { mode: Mode::Receive, record: false, playing: false, pos: None, jitter_samples: 100, input_thru: true, preview: false };
     rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
-    assert!(out.iter().all(|s| (*s - 0.5).abs() < 1e-6), "0.25 input + 0.5 live * 0.5 gain");
+    // The live audio fades in over its first few milliseconds, then plays at full level.
+    assert!(out[BLOCK - 1..].iter().all(|s| (*s - 0.5).abs() < 1e-6), "0.25 input + 0.5 live * 0.5 gain");
+    assert!(out.windows(2).all(|w| w[1] >= w[0] - 1e-6), "fades in, never jumps down");
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "catching up after a burst must not underrun");
 
     // The take ends: leftover live audio is discarded, output goes quiet.
@@ -323,7 +325,8 @@ fn falling_behind_skips_to_the_live_edge() {
     rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
     assert_eq!(shared.live_catchups.load(Ordering::Relaxed), 1);
     let newest = next as usize;
-    assert_eq!(out[0], (newest - target - BLOCK) as f32, "plays from the live edge, not the late audio");
+    let fade = 192; // 4 ms at 48 kHz
+    assert_eq!(out[fade], (newest - target - BLOCK + fade) as f32, "plays from the live edge, not the late audio");
     assert_eq!(rt_left(&out, newest), target, "only the jitter buffer is left waiting");
     assert_eq!(shared.underruns.load(Ordering::Relaxed), 0, "catching up must not underrun");
 
@@ -361,7 +364,8 @@ fn jitter_buffer_waits_then_recovers_from_underrun() {
         live_tx.push(1.0).unwrap();
     }
     rt.process(&mut [&mut out[..]], &info, &gains, &[], &mut mo);
-    assert!(out.iter().all(|s| *s == 1.0), "plays once the target is buffered");
+    assert!(out[192..].iter().all(|s| *s == 1.0), "plays once the target is buffered, after a 4 ms fade-in");
+    assert!(out[0] > 0.0 && out[0] < 0.01, "and fades in rather than starting at full level");
 
     // Drain it dry: an underrun is counted and it re-primes.
     for _ in 0..5 {

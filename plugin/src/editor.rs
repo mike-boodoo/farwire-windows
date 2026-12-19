@@ -874,7 +874,7 @@ fn draw_update(ui: &mut egui::Ui, state: &crate::update::State, later: &mut Opti
             // The update prompt: hard to miss, one click to update.
             egui::Frame::new()
                 .fill(Color32::from_rgb(70, 52, 20))
-                .stroke(egui::Stroke::new(1.0, AMBER))
+                .stroke(egui::Stroke::new(1.0_f32, AMBER))
                 .corner_radius(4.0)
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
